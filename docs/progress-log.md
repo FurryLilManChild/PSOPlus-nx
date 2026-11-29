@@ -1,5 +1,12 @@
 # Progress log (newest first)
 
+## 2026-11-29: Right stick camera: invert options
+
+Owner's console test of 1733300: the camera works well ("great so far"); asked for inverted axes. Two settings,
+shown under Controls > Right stick when Camera is chosen: Invert left and right (`cam_invert_x`) and Invert up
+and down (`cam_invert_y`), both off by default, saved in settings.ini, applied at once, and named in the
+`[settings] right stick:` log line. cam_stick.c negates the stick axis before the yaw and height steps.
+
 ## 2026-11-28: Right stick camera, opt-in (not yet tested on the console)
 
 New port option, menu > Controls > Right stick: Menus (default, the original game) or Camera. Saved as

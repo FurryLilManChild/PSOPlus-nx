@@ -206,6 +206,8 @@ void hle_cam_position(Cpu* c) {
     } else {
         set_owner(OWN_CAMERA, 0);
         int x = (int16_t)ld16r(g_pad_ea + PAD_CSTICK_X), y = (int16_t)ld16r(g_pad_ea + PAD_CSTICK_Y);
+        if (g_settings.cam_invert_x) x = -x;  /* Controls > Invert left and right / up and down */
+        if (g_settings.cam_invert_y) y = -y;
         st32r(cam + CAM_YAW, cam_yaw_step(ld32r(cam + CAM_YAW), x, dt));
         g_height = cam_height_step(g_height, y, dt);
     }

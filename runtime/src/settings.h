@@ -48,6 +48,8 @@ typedef struct Settings {
                            else 1224, 1428 or 1785 (platform_set_cpu_clock) */
     int pad_map[GC_INPUTS];  /* Switch: SW_* for each GC_IN_*; saved as map_<input>=<button> (settings.c) */
     int right_stick;    /* RIGHT_STICK_*: what the right stick (the GameCube C-stick) does in the field (cam_stick.c) */
+    int cam_invert_x;   /* right stick camera: 1 = left and right turn the other way */
+    int cam_invert_y;   /* right stick camera: 1 = up and down move the camera the other way */
     /* online play (net_native.c): the DNS server(s) asked for the game's server names, "a.b.c.d" or
      * "a.b.c.d:port", or two of them separated by a comma (the second asked when the first does not answer).
      * Empty (the default): Schtserv's 3.18.217.27, then its older 144.217.87.48. Saved as net_dns=... */

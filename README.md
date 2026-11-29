@@ -75,6 +75,8 @@ Controls > Right stick has two choices:
   again (this also resets the height). Your character still runs the way you push the left stick, as seen on screen. When the camera would end
   up in a wall while you run, the game moves it as it always did.
 
+With Camera chosen, two more options appear: **Invert left and right** and **Invert up and down**.
+
 The camera only answers the stick in single-player view while no window is open. In the main menu, chat, word
 select, shops, counters and trades the stick works as in the original game. Bosses, quest scenes and
 conversations keep the game's own camera, and split screen keeps the original right stick. The change applies

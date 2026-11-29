@@ -658,6 +658,15 @@ void right_stick_option() {
         g_settings.right_stick = RIGHT_STICK_CAMERA;
         settings_apply();
     }
+    if (g_settings.right_stick == RIGHT_STICK_CAMERA) {
+        if (check("Invert left and right", &g_settings.cam_invert_x,
+                  "Pushing the stick right turns the camera the other way."))
+            settings_apply();
+        ImGui::SameLine();
+        if (check("Invert up and down", &g_settings.cam_invert_y,
+                  "Pushing the stick up raises the camera (look down) instead of lowering it (look up)."))
+            settings_apply();
+    }
     note("Camera: bosses, quest scenes and conversations keep the game's own camera. Split screen keeps the original "
          "right stick.");
 }
