@@ -1,5 +1,13 @@
 # Progress log (newest first)
 
+## 2026-11-29: Right stick camera: the game's own camera when the stick is not in use
+
+Owner's request after playing: keep the original follow and recentre except while the camera stick is in use.
+cam_stick.c: the stick moving the camera (outside the dead zone) stamps the VI field; while within
+CAM_HOLD_FIELDS (60, about a second) of that, update_follow_motion_state keeps the yaw as before and clears
+idle_frames (+0xF4, so the game's 250-frame recentre counts from the stick's release); after it, the game's own
+follow and recentre run untouched from wherever the camera is. Height stays where set (L resets it).
+
 ## 2026-11-29: Right stick camera: invert options
 
 Owner's console test of 1733300: the camera works well ("great so far"); asked for inverted axes. Two settings,

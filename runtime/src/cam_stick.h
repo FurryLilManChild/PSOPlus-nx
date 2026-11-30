@@ -11,6 +11,8 @@
 
 #define CAM_STICK_DEAD       31        /* the game's own dead zone: its pad update (which calls map_c_stick_to_buttons at 0x801A62E0) zeroes |v| <= 31 */
 #define CAM_STICK_FULL       100       /* full deflection from the port's pads (input_hid.c axis8, input_sdl.c) */
+#define CAM_HOLD_FIELDS      60u       /* after the stick is let go, VI fields (60 a second) before the game's own
+                                          follow and recentre take over again from where the camera is */
 #define CAM_YAW_PER_SEC      32768.0f  /* yaw units per second at full deflection: 0x8000 = 180 degrees */
 #define CAM_YAW_SIGN         1         /* stick right turns the view right (the game's manual camera turns the same way) */
 #define CAM_HEIGHT_PER_SEC   45.0f     /* eye height change per second at full deflection (world units) */

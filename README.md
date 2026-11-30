@@ -70,8 +70,9 @@ Controls > Right stick has two choices:
 
 - **Menus** (the default): the right stick works as the GameCube's C-stick did in the original game.
 - **Camera**: in the field, left and right turn the camera around your character; push up to look up (the camera
-  goes lower) and down to look down (it goes higher). The camera stays where you put it instead of swinging back
-  behind you; press L (the game's camera reset button; R if the game's options swap them) to put it behind you
+  goes lower) and down to look down (it goes higher). While you use the stick the camera stays where you put it;
+  about a second after you let go, the game's own camera takes over again from there (it follows behind you as
+  you run and recentres when you stand still). Press L (the game's camera reset button; R if the game's options swap them) to put it behind you
   again (this also resets the height). Your character still runs the way you push the left stick, as seen on screen. When the camera would end
   up in a wall while you run, the game moves it as it always did.
 

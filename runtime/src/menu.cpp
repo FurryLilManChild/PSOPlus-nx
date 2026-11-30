@@ -652,8 +652,9 @@ void right_stick_option() {
     }
     ImGui::SameLine();
     if (radio("Camera", g_settings.right_stick == RIGHT_STICK_CAMERA,
-              "Left and right turn the camera around your character; up looks up and down looks down. The camera "
-              "stays where you put it; L still puts it back behind you. Only in single-player view, and only while no "
+              "Left and right turn the camera around your character; up looks up and down looks down. While you use "
+              "the stick the camera stays where you put it; a second after you let go, the game's own camera takes "
+              "over again. L still puts it back behind you. Only in single-player view, and only while no "
               "window is open: in menus, chat, word select and shops the stick works as in the original game.")) {
         g_settings.right_stick = RIGHT_STICK_CAMERA;
         settings_apply();

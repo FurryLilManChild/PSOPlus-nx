@@ -56,6 +56,7 @@ void f_801A6A5C_orig(Cpu* c);  /* map_c_stick_to_buttons */
 #define CAM_STATE       0x24u   /* 1 = following */
 #define CAM_YAW         0x30u
 #define CAM_EYE_Y       0xE0u   /* eye_offset.y */
+#define CAM_IDLE        0xF4u   /* idle_frames: over 250 the game recentres (stw 0,0xF4 at 0x8006E630) */
 #define CAM_MOTION      0xF8u   /* motion_state: 0 still, 1 moving, 2 recentring */
 #define CAM_FOLLOW_FL   0xFCu   /* follow_flags: 1 obstruction predicted, 8 offsets requested (boss arenas) */
 #define CAM_CLOSE_UP    0x100u  /* conversation close-up */
@@ -72,6 +73,7 @@ enum { OWN_GAME, OWN_CAMERA, OWN_MENUS };
 static int g_owner = OWN_GAME;
 static uint32_t g_owner_why;      /* OWN_MENUS: the window bits; OWN_GAME: the reason bit */
 static uint32_t g_stamp;          /* VI field of the last camera update */
+static uint32_t g_used;           /* VI field the stick last moved the camera (0 = not since the start) */
 static uint32_t g_pad_ea;         /* the controller context the camera reads */
 static int g_latch;               /* the stick was turning the camera: no direction bits until it is released */
 static float g_height;            /* eye height offset (cam_stick.h), kept between frames */
@@ -168,7 +170,12 @@ static void set_owner(int owner, uint32_t why) {
     log_owner(owner, why);
 }
 
-/* update_follow_motion_state: the game's own, then the yaw put back unless its wall handling turned it */
+/* the stick moved the camera within the last CAM_HOLD_FIELDS: the game's follow and recentre wait */
+static int stick_holds(void) { return g_used && vi_field_count() - g_used <= CAM_HOLD_FIELDS; }
+
+/* update_follow_motion_state: the game's own; while the stick holds the camera, the yaw is put back (unless the
+ * game's wall handling turned it) and the idle count starts over, so the game's recentre waits its full time
+ * after the stick is let go. Otherwise the game's own follow and recentre, from wherever the camera is. */
 void hle_cam_motion(Cpu* c) {
     uint32_t cam = c->r[3];
     if (!enabled() || not_eligible(cam)) {
@@ -179,6 +186,11 @@ void hle_cam_motion(Cpu* c) {
     /* run_task's recentre (L, quest cam_adj) stores rotation_y + 0x8000 unmasked (0x8006E614) before this runs:
      * that value, new since our last frame, resets the eye height too */
     if (yaw != g_last_yaw && yaw == ld32r(ld32r(cam + CAM_ACTOR) + PL_ROT_Y) + 0x8000u) g_height = 0.0f;
+    if (!stick_holds()) {
+        f_8006D6DC_orig(c);
+        return;
+    }
+    st32r(cam + CAM_IDLE, 0);
     f_8006D6DC_orig(c);
     if (!(motion == 1 && (follow & 1))) st32r(cam + CAM_YAW, yaw);
 }
@@ -208,6 +220,7 @@ void hle_cam_position(Cpu* c) {
         int x = (int16_t)ld16r(g_pad_ea + PAD_CSTICK_X), y = (int16_t)ld16r(g_pad_ea + PAD_CSTICK_Y);
         if (g_settings.cam_invert_x) x = -x;  /* Controls > Invert left and right / up and down */
         if (g_settings.cam_invert_y) y = -y;
+        if (cam_axis(x) != 0.0f || cam_axis(y) != 0.0f) g_used = now ? now : 1;
         st32r(cam + CAM_YAW, cam_yaw_step(ld32r(cam + CAM_YAW), x, dt));
         g_height = cam_height_step(g_height, y, dt);
     }
