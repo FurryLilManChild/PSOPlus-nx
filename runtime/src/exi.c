@@ -52,7 +52,7 @@ typedef struct {
     uint32_t pos, addr, rd;
     uint8_t buf[128];
     _Atomic int dirty;         /* changed since the file was last written */
-    _Atomic uint64_t touched;  /* rt_ticks() of the last change */
+    _Atomic uint64_t touched;  /* platform_now_ns() of the last change (host time: the file is written during a pause too) */
     mtx_t lock;                /* mem vs. the writer thread's snapshot */
 } Card;
 static struct Ipl g_ipl;
@@ -81,7 +81,7 @@ static void card_write_file(Card* c) {
 }
 
 static void card_save(Card* c) {  /* called with mem changed */
-    atomic_store(&c->touched, rt_ticks());
+    atomic_store(&c->touched, platform_now_ns());
     atomic_store(&c->dirty, 1);
 }
 
@@ -93,7 +93,7 @@ static int card_writer(void* arg) {
     for (;;) {
         struct timespec ts = {0, 100000000};
         thrd_sleep(&ts, NULL);
-        if (atomic_load(&c->dirty) && rt_ticks() - atomic_load(&c->touched) > 40500000ull / 2) card_write_file(c);
+        if (atomic_load(&c->dirty) && platform_now_ns() - atomic_load(&c->touched) > 500000000ull) card_write_file(c);
     }
     return 0;
 }

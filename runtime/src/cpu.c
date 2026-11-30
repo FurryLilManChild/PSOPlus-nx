@@ -86,6 +86,9 @@ void rt_clock_hold(int on) {
         atomic_store(&g_clock_held, 0);
     }
 }
+/* the time base stands still now: the device timer threads wait in steps instead of spinning on a deadline
+ * that cannot come closer */
+int rt_clock_held(void) { return atomic_load_explicit(&g_clock_held, memory_order_relaxed); }
 /* SR_DETCLOCK=1 (online play groundwork, docs/ONLINE.md): the time the game reads follows the game, not
  * the host clock. Each game frame end (frame_pacing.c) moves it on by one 60 Hz frame; within a frame,
  * each guest thread has its own count that moves on one tick per read, so a thread's readings depend

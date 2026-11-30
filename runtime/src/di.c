@@ -204,6 +204,7 @@ static int di_timer(void* arg) {
         struct timespec ts;
         timespec_get(&ts, TIME_UTC);
         int64_t ns = left * 2000 / 81;  /* ticks at 40.5 MHz -> ns */
+        if (rt_clock_held()) ns = 5000000;  /* paused: the completion does not come closer; look again in 5 ms */
         ts.tv_sec += ns / 1000000000;
         ts.tv_nsec += ns % 1000000000;
         if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }

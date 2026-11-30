@@ -1,0 +1,126 @@
+/* Diagnostics for slow stretches (the Episode II boss fights): the pure parts, kept apart so a host test
+ * (tools/tests/perf_diag_test.c) can run them.
+ *   - slow-second classification: a second whose shown frame rate is under SLOW_FPS is "slow"; the second
+ *     after a slow one is logged too ("recovery"); a stretch of slow seconds ends after STRETCH_END_SECS
+ *     seconds in a row that are not slow. Seconds the game did not run normally (the port menu's pause,
+ *     HOME or sleep, before the first frame) are skipped: neither slow nor normal.
+ *   - numbered log sets (psoplus-NNN.log, psoplus-NNN.err.log): the next number and the old sets to delete.
+ *   - a counting table for the sampling profiler: (function, return address) pairs.
+ * The per-second figures themselves (PerfTotals) are gathered on the Switch by platform_switch.c. */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SLOW_FPS 28.0
+#define STRETCH_END_SECS 3
+
+/* ---- running totals, never reset, read once a second (any thread; each field written by one thread) ----
+ * ticks: the guest timebase (40.5 MHz, rt_ticks); ns: host nanoseconds */
+typedef struct PerfTotals {
+    /* frame_pacing.c (game thread) */
+    uint64_t flips;              /* the game's display flips (game frames) */
+    uint64_t work_ns;            /* game work between flips, idle waits left out (as the [pace] line) */
+    uint64_t idle_ticks;         /* sched.c: the guest CPU idle, no ready thread */
+    uint32_t area, floor;        /* the game's current area type and floor number (game_addrs.h) */
+    /* gx_render.c / gx_fifo.c (GP thread and its decode helper) */
+    uint64_t gp_frames;          /* frames the GP thread finished (XFB copies) */
+    uint64_t gp_busy;            /* GP thread busy (ticks; its waits for the render thread left out) */
+    uint64_t gp_draw;            /* of it, draw processing (decode, states, lookups; the take-frame wait inside) */
+    uint64_t gp_take_wait;       /* waits for a free frame from inside draw processing */
+    uint64_t gp_wait;            /* all waits for the render thread (a free frame, the submission) */
+    uint64_t gp_dec, gp_dec_wait, gp_state, gp_tex;  /* parts of draw processing */
+    uint64_t gp_helper;          /* vertex decode on the helper thread */
+    uint64_t draws, verts;
+    uint64_t efb_copies, efb_copy_z, ind_draws, ztex_draws;
+    uint64_t tex_decodes, tex_decode_bytes;  /* gx_texture.c: textures decoded (new or changed) */
+    uint64_t disc_bytes;
+    /* the render backend (render thread, GPU timestamps) */
+    uint64_t shown;              /* game frames presented on screen (the menu's pause frames not counted) */
+    uint64_t rt_frames, rt_busy_ns, rt_gpu_wait_ns;
+    uint64_t gpu_frames, gpu_ns;
+    uint64_t gpu_part_ns[4];     /* GPU_PART_*: scene, EFB copies, picture options, upscale / present */
+    uint64_t gpu_split_frames;   /* frames with the split measured */
+    uint64_t prims, frag;        /* GPU counters: input primitives, fragment shader runs */
+    uint64_t tex_uploads, tex_upload_bytes;
+} PerfTotals;
+enum { GPU_PART_SCENE, GPU_PART_COPY, GPU_PART_PICTURE, GPU_PART_PRESENT, GPU_PARTS };
+void pace_perf_totals(PerfTotals* t);    /* frame_pacing.c */
+void gx_perf_totals(PerfTotals* t);      /* gx_render.c */
+void render_perf_totals(PerfTotals* t);  /* the render backend (Switch: render_deko.c) */
+
+/* vertex formats by decode time (gx_render.c): the attribute layout (VCD low / high, VAT A / B / C) */
+#define VFMT_SLOTS 256
+typedef struct VtxFmtTotals {
+    uint32_t vcd_lo, vcd_hi, vat_a, vat_b, vat_c, size;  /* size: bytes per vertex in the stream */
+    uint64_t verts, draws, ticks;                         /* ticks: decode time, the GP thread and the helper */
+} VtxFmtTotals;
+/* a copy of the table (any thread); returns the formats filled (the last slot holds every format past the table) */
+unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max);
+/* "pos f32x3 i16, nrm -, c0 d rgba8, tex0 i16 s16x2, ..." */
+void vtxfmt_describe(const VtxFmtTotals* f, char* out, size_t n);
+
+/* the game's area type (pso-decomp floor_area) -> name and episode ("" when unknown) */
+const char* pso_area_name(uint32_t area);
+const char* pso_area_episode(uint32_t area);
+int pso_area_is_boss(uint32_t area);
+
+/* ---- slow seconds ---- */
+enum { SEC_SKIP, SEC_NORMAL, SEC_SLOW, SEC_RECOVERY };  /* what one second was */
+enum { EV_STRETCH_BEGIN = 1, EV_STRETCH_END = 2 };     /* events at that second (bits) */
+typedef struct SlowState {
+    int prev_slow;            /* the second before was slow */
+    int in_stretch;
+    unsigned normal_run;      /* seconds in a row that were not slow (skipped ones count) */
+    unsigned stretch_no;      /* stretches so far (the current one's number while in_stretch) */
+    unsigned stretch_secs;    /* slow seconds in the current stretch */
+    double stretch_fps_sum, stretch_fps_min;
+    double stretch_start_s;   /* session time of its first slow second */
+    unsigned long long slow_total, skip_total, normal_total;
+} SlowState;
+/* one second: shown frames over elapsed_ns. skip: the game did not run normally in it. Returns SEC_*; *events
+ * gets EV_* bits. now_s: the second's session time (for the stretch's start). */
+int slow_second(SlowState* s, unsigned shown, uint64_t elapsed_ns, int skip, double now_s, unsigned* events);
+double slow_fps(unsigned shown, uint64_t elapsed_ns);
+
+/* ---- log rate limit: at most `cap` lines; *suppressed counts the rest ---- */
+typedef struct LineCap {
+    unsigned cap, written, suppressed;
+} LineCap;
+int line_cap_take(LineCap* c);  /* 1: write it */
+
+/* ---- numbered log sets ---- */
+/* "psoplus-NNN.log" or "psoplus-NNN.err.log" (NNN decimal, at least one digit) -> 1 and *num */
+int logset_parse_name(const char* name, unsigned* num);
+/* the next set's number (one more than the highest present, 1 when none) and the sets to delete so that,
+ * with the new one, `keep` remain. nums may repeat (both files of a set). del gets each number once,
+ * ascending; returns how many (at most max_del). */
+unsigned logset_plan(const unsigned* nums, size_t n, unsigned keep, unsigned* del, size_t max_del, size_t* ndel);
+
+/* ---- counting table (fn, lr) -> count; open addressing, no deletes ---- */
+typedef struct ProfEntry {
+    uint32_t fn, lr, count;
+} ProfEntry;
+typedef struct ProfTable {
+    ProfEntry* e;
+    uint32_t size;  /* a power of two */
+    uint32_t used;
+    uint64_t total, lost;
+} ProfTable;
+void prof_table_init(ProfTable* t, ProfEntry* storage, uint32_t size);
+void prof_table_clear(ProfTable* t);
+void prof_table_add(ProfTable* t, uint32_t fn, uint32_t lr, uint32_t n);
+void prof_table_merge(ProfTable* dst, const ProfTable* src);
+/* the top functions by samples (all return addresses together), each with its busiest return address and
+ * that address's share; returns how many (at most k). scratch: room for t->size function totals. */
+typedef struct ProfTop {
+    uint32_t fn, count, lr, lr_count;
+} ProfTop;
+unsigned prof_table_top(const ProfTable* t, ProfTop* out, unsigned k, ProfEntry* scratch);
+
+#ifdef __cplusplus
+}
+#endif

@@ -20,6 +20,7 @@ typedef struct NetStatus {   /* for the port menu (System page) */
     int started;             /* the game has started its network this session (sockets tried) */
 } NetStatus;
 void net_status(NetStatus* out);  /* any thread */
+int net_session_active(void);     /* any thread: the game's network library is started (online), not shut down yet */
 
 /* platform layer (Switch: platform_switch.c, libnx sockets and nifm; elsewhere net_native.c) */
 typedef struct NetIpConfig {

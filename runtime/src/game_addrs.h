@@ -17,6 +17,12 @@
 #define OS_IDLE_CONTEXT     (OS_RUNQUEUE + 0x720)
 #define OS_DEFAULT_THREAD   (OS_RUNQUEUE + 0x410)
 #define OS_RUNQUEUE_BITS    0x805D70D0u
+
+/* the game's current floor and its area type (pso-decomp TScene.cpp: current_floor_index and
+ * current_floor_area_type in .sbss, written by set_current_floor_area 0x80203470 at r13-0x4640 and r13-0x463C,
+ * r13 = 0x805DA600; read by get_current_floor_area 0x802034A8, checked in our PsoV3.dol's generated code) */
+#define PSO_CURRENT_FLOOR_INDEX 0x805D5FC0u
+#define PSO_CURRENT_FLOOR_AREA  0x805D5FC4u
 #define OS_RUNQUEUE_HINT    0x805D70D4u
 #define OS_RESCHEDULE       0x805D70D8u
 

@@ -1,5 +1,69 @@
 # Progress log (newest first)
 
+## 2026-11-30: Boss slowdown diagnostics and the menu's offline pause (test build, not yet run on the console)
+
+A player reported heavy slowdown in the Episode II boss fights (Barba Ray, Gol Dragon, Gal Gryphon, Olga Flow).
+This build makes one play of those fights enough to tell which stage limits the frame and where its time goes.
+Everything is on by default; nothing in env.txt is needed.
+
+Diagnostics (runtime/src/perf_diag.c/.h for the pure parts, platform_switch.c for the Switch's reports):
+- Slow seconds: once a second the profiler thread (core 2) reads running totals from the game thread
+  (frame_pacing.c), the GP thread and its decode helper (gx_render.c), the render thread and GPU timestamps
+  (render_deko.c). A second with fewer than 28 frames shown on screen gets one `[slow]` line, and so does the
+  second after it: shown fps; game work and guest idle per game frame (the [pace] definition); GP thread busy split
+  into parsing and other, vertex decode (of it waiting for the helper) plus the helper, state snapshots, texture
+  lookups, and its wait for the render thread; render thread ms and its wait for the GPU; GPU ms split into scene,
+  EFB copies, picture options, upscale / present; per frame draws, vertices, primitives, fragment shader runs, EFB
+  copies (from depth), indirect-texture and Z-texture draws; this second's texture uploads, textures decoded and
+  disc KB; the clocks read back, docked / handheld, internal resolution, 4:3 / 16:9; floor and area; the largest
+  of the four per-frame times. At most 900 lines; seconds paused, out of focus or before the first frame are not
+  measured. `[slow] stretch N begins / ended` mark stretches (one ends after 3 seconds in a row not slow).
+- Areas: `[area] floor F, area type 0xNN <name> (<episode>)` whenever they change (at most 400). current_floor_index
+  0x805D5FC0 and current_floor_area_type 0x805D5FC4 (pso-decomp TScene.cpp; set_current_floor_area 0x80203470 and
+  get_current_floor_area 0x802034A8 checked in our generated code: r13-0x4640 / r13-0x463C, r13 0x805DA600). Names
+  from pso-decomp's floor_area enum (Gal Gryphon 0x1E, Olga Flow 0x1F, Barba Ray 0x20, Gol Dragon 0x21); the
+  episode is derived from the area type, not read from a game variable.
+- Profiler always on: 1 ms samples of the last function entered and its return address, kept per second and
+  merged into slow or normal tables. `[profile-slow]` top 25 functions of slow samples, each with its busiest return
+  address and its share (a caller's code after a call still counts for the callee; the return address names that
+  caller), at each stretch's end and every 10 s while there are any, plus the top 5 vertex formats by decode time
+  in those seconds. `[profile-session]` every 60 s and at a clean exit: counts, the session's slow top 25 (not
+  repeated while unchanged), the normal top 15 (every 5 minutes and at exit), the sampler's own CPU time.
+  SR_PROFILE=1 keeps the old all-samples report too.
+- GPU split: timestamps where the work changes between scene, EFB copies (and texture blits), picture options and
+  the XFB copy / FSR / overlay; also in the [deko3d] block ("GPU split ms/frame"). Frames with more than 127 changes
+  are left out and counted.
+- Vertex formats: each draw's attribute layout (VCD, VAT) gets a slot; decode time is charged to it on the GP thread
+  (inline decodes, queueing, jobs it runs itself) and on the helper.
+- Logs: each launch writes logs/psoplus-NNN.log (stderr) and logs/psoplus-NNN.err.log (stdout and a fatal
+  error's message); the last 10 sets are kept. psoplus.log is written alongside as a copy (psoplus.prev.log as
+  before). The build line stays first in both; the second line `[log] this session: ...` names the files and what
+  was deleted, or why the numbered log could not be opened (then psoplus.log alone, as before). The log's
+  once-a-second flush now follows the host clock (it stood still while paused).
+
+Menu pause (offline): opening the menu calls rt_pause_set(RT_PAUSE_MENU) (frame_pacing.c, generalising the old
+rt_host_pause): the guest time base stops at once (cpu.c rt_clock_hold: no retraces, alarms, AI DMA or disc
+completions come due) and the game thread waits at its next flip, between two frames, holding the guest CPU, so no
+other guest thread runs. The VI, AI, decrementer and disc timer threads wait in 5 ms steps while the clock is held.
+Audio fades to silence over 5 ms and stops (audio_switch.c; mixed frames still arriving are dropped), fading back in
+over 5 ms on resume. The render thread draws the menu over the game's last picture about 30 times a second
+(render_deko.c pause_tick; the picture is captured before the overlay, or taken from the last shown frame if no game
+frame came after the pause began). Closed, the time base carries on from the same value: no catch-up. Online
+(net_native.c: from the game's network library start to its shutdown) nothing changes. Logs: `[menu] game paused
+(offline)`, `[pause] game thread held at its frame end (N ms after the pause began)`, `[menu] drawing the menu over
+the paused game's last picture`, `[menu] game resumed after N.N s`, `[menu] game keeps running (online)`. The stall
+watches skip paused time and the 6 s after; the memory card file's 0.5 s write delay follows the host clock.
+
+Cost: the sampler wakes 1000 times a second on core 2 (it was already doing so with SR_PROFILE); its own CPU time is
+in the [profile-session] line. Per draw: a format lookup (one compare with the last layout) and two timer reads per
+decode job the GP thread runs itself. Per frame: a few counter adds and about 7 GPU timestamps plus 2 per EFB copy.
+Once a second: about 50 KB of table merges on core 2, and on a slow second one clock read and one log line.
+
+Checks (cloud): Switch build compiles with no new warnings; host tests pass, new tools/tests/run_perf_diag_test.sh
+(57 checks: slow-second classification and stretches, the line cap, log set names / numbering / deletion, the
+profile table and its top list, area names, vertex format text). Not checked: anything on the console (the pause
+itself, its audio, the pause frames, the GPU split's figures, the sampler's real cost).
+
 ## 2026-11-29: Right stick camera: the game's own camera when the stick is not in use
 
 Owner's request after playing: keep the original follow and recentre except while the camera stick is in use.

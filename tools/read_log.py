@@ -9,8 +9,13 @@ WRONG BUILD. Otherwise prints the facts, each with the log line it comes from:
   boot       disc, PsoV3.dol load, the [boot] line
   end        how the run ended: fatal error, host crash (with exe+offsets to symbolize), or still running
   pace       the [pace] lines (frames per second, game work, GPU)
+  slow       slow stretches ([slow] stretch lines; each slow second has a full [slow] line in the log)
+  area       the game's floor / area changes ([area]), the port menu's pause ([menu], [pause])
   devices    unmodelled register accesses ([mmio]), DSP/AX, disc and card errors
+  err        the .err.log beside a numbered Switch log (logs/psoplus-NNN.log): a fatal error's message
   last       the last 15 lines
+
+Switch logs: each launch writes logs/psoplus-NNN.log (+ .err.log); psoplus.log is a copy of the newest.
 """
 import argparse
 import re
@@ -38,13 +43,23 @@ def main():
         return [(i + 1, l) for i, l in enumerate(lines) if re.search(pat, l)][:n]
 
     for tag, pat in (("boot", r"\[(disc|load|boot)\]"), ("end", r"FATAL|fatal|\[crash\]|Assertion|panic"),
-                     ("pace", r"\[pace\]"), ("devices", r"\[mmio\]|\[dsp\].*(unknown|unexpected)|\[di\].*error|\[exi\].*(error|unknown)"),
+                     ("pace", r"\[pace\]"), ("slow", r"\[slow\] stretch"), ("area", r"\[area\]|\[menu\]|\[pause\]"),
+                     ("devices", r"\[mmio\]|\[dsp\].*(unknown|unexpected)|\[di\].*error|\[exi\].*(error|unknown)"),
                      ("watchdog", r"\[watchdog\]|stall|hang")):
         hits = grep(pat, 12)
         if not hits:
             print("%-10s (no lines)" % tag)
         for k, (i, l) in enumerate(hits):
             print("%-10s %6d: %s" % (tag if k == 0 else "", i, l.strip()[:220]))
+    if a.log.endswith(".log") and not a.log.endswith(".err.log"):
+        err = a.log[:-4] + ".err.log"
+        try:
+            el = open(err, encoding="utf-8", errors="replace").read().splitlines()
+            print("err        %s: %s" % (err, "empty" if not el else ""))
+            for l in el[:10]:
+                print("           " + l.strip()[:220])
+        except OSError:
+            pass
     crash = [l for l in lines if "exe+" in l]
     if crash:
         print("symbolize  llvm-symbolizer --obj=psoplus.exe with the image base + each exe+ offset:")

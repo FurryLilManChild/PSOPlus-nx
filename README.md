@@ -50,6 +50,10 @@ valid.
 Hold **Minus** for half a second (single Joy-Con: + or -). L/R or ZL/ZR change pages, the D-pad or stick
 moves, A chooses, B goes back or closes.
 
+Offline, the menu pauses the game: the game stops between two frames, its sound fades out, and it carries on
+from the same moment when the menu closes. Online the game keeps running behind the menu (the server and the
+other players do not wait).
+
 - **Performance**: CPU clock (Stock, 1224, 1428 or 1785 MHz) and an FPS counter. The clock applies only while
   the game is on screen and returns to stock in the HOME menu, in sleep and on exit. If you use sys-clk, turn
   off its profile for this game, or it overrides the menu.
@@ -111,14 +115,19 @@ Every area was tested, but that cannot rule out every bug. If you find one, plea
 - The ending movies use a different path from the opening movies and have not been checked on the console yet.
 - Resetting the game from inside the game can hang. Close it from the HOME menu instead.
 - Some busy Episode II areas dip below 30 fps at stock clocks; use 1224 MHz (see Performance).
-- The port menu does not pause the game (it keeps running behind the menu, with your buttons going to the
-  menu), and the frame rate can drop while the menu is open.
+- The port menu pauses the game only offline (test build, not yet confirmed on the console). Online the game
+  keeps running behind it, with your buttons going to the menu, and the frame rate can drop while it is open.
+  While paused, the picture behind the menu is the game's last frame: a Display change (16:9, resolution)
+  shows once the menu is closed.
 - Only the USA disc, revision 2.
 
 ## Reporting problems
 
-Each session writes `sdmc:/switch/psoplus/psoplus.log` (the one before is `psoplus.prev.log`). Please attach
-both to an issue, with what you were doing and where in the game.
+Each launch writes its own log set in `sdmc:/switch/psoplus/logs/`: `psoplus-001.log`, `psoplus-002.log` and so
+on (the number goes up with every launch; the last 10 are kept), each with a `.err.log` beside it that holds a
+fatal error's message (empty after a normal session). `sdmc:/switch/psoplus/psoplus.log` is a copy of the
+current session's log (the one before is `psoplus.prev.log`). Please attach the whole `logs` folder to an issue
+(or at least the newest numbered logs), with what you were doing and where in the game.
 
 ## Building from source
 

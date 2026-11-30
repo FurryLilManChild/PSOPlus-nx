@@ -39,6 +39,15 @@ void platform_local_time(int* year, int* month, int* day, int* hour, int* minute
 uint64_t platform_now_ns(void);  /* monotonic, cheap (called thousands of times a frame) */
 void platform_sleep_ns(uint64_t ns);  /* a precise sleep (sub-millisecond) */
 void rt_host_pause(int on);  /* frame_pacing.c: hold the game thread at its next frame end (iOS background) */
+/* frame_pacing.c: pause the game for a reason (bits RT_PAUSE_*; the game runs again when none is left): the time
+ * base stops at once (cpu.c rt_clock_hold: no retraces, alarms, audio DMA or disc completions) and the game
+ * thread waits at its next frame end, between two frames. */
+enum { RT_PAUSE_HOST = 1, RT_PAUSE_MENU = 2 };
+void rt_pause_set(unsigned reason, int on);
+unsigned rt_pause_bits(void);          /* the reasons now (0: running) */
+int rt_pause_held(void);               /* the game thread is waiting at its frame end now */
+unsigned rt_pause_generation(void);    /* counts pause starts and ends (a second with a change is not measured) */
+uint64_t rt_pause_last_end_ns(void);   /* platform_now_ns of the last resume (0: never) */
 void platform_audio_pause(int on);  /* audio_sdl.c: stop the output and drop what is queued */
 void platform_audio_shutdown(void);  /* SDL hosts: close once, prevent later producer calls into SDL */
 #ifdef __ANDROID__
@@ -57,6 +66,7 @@ void game_mods_frame(void);   /* once a presented frame (gx_render.c) */  /* bel
 
 /* log.c */
 void rt_log(const char* fmt, ...);
+void rt_log_flush(void);  /* the session log and its copy (Switch: psoplus.log) to the card */
 _Noreturn void rt_fatal(const char* fmt, ...);
 /* Application-owned persistent-data handlers; Android runs these before process termination. */
 int rt_atexit(void (*handler)(void));
@@ -99,6 +109,7 @@ void load_game(void);   /* DOL sections, boot info, FST, the REL module linked a
 void cpu_init(Cpu* c);
 uint64_t rt_ticks(void);  /* guest timebase ticks since boot (40.5 MHz) */
 void rt_clock_hold(int on);  /* cpu.c: stop/restart the time base (host pause) */
+int rt_clock_held(void);     /* cpu.c: 1 while the time base stands still (timer threads wait in 5 ms steps) */
 
 /* sched.c: guest threads and interrupts */
 #define RT_IRQ_DEC    1u   /* decrementer: OSAlarm */

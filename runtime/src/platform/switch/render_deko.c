@@ -22,6 +22,7 @@
 #include "gx_spec_dksh.h"     /* generated: tools/gen_shaders.py (specialized fragment shaders) */
 #include "gx_shader_key.h"
 #include "overlay.h"
+#include "perf_diag.h"
 #include "runtime.h"
 #include "settings.h"
 #include "third_party/stb_image_write.h"  /* the implementation is compiled in runtime/src/texpack.c */
@@ -137,6 +138,7 @@ static DkImage g_ov_image;
 static unsigned g_ov_version = ~0u;
 static DkSwapchain g_swap;
 static DkImage g_fb[3], g_efb, g_efb_depth;  /* g_fb: g_nfb swapchain images */
+static DkImage g_pause_img;  /* the game's last picture without the overlay, while the port menu pauses the game */
 static int g_nfb = 3;
 static DkImageView g_efb_view, g_efb_depth_view;
 static unsigned g_slot;
@@ -196,6 +198,89 @@ static unsigned g_gpu_n;
 static float g_s_sum;
 
 static volatile double g_gpu_ms_avg = -1.0;  /* smoothed, for frame_pacing.c */
+
+/* running totals for the slow-second lines (platform_switch.c reads them once a second; render thread writes) */
+static uint64_t g_tot_shown, g_tot_frames, g_tot_busy_ns, g_tot_gpu_wait_ns, g_tot_gpu_frames, g_tot_gpu_ns,
+    g_tot_prims, g_tot_frag, g_tot_uploads, g_tot_upload_bytes, g_tot_split_frames, g_tot_part_ns[GPU_PARTS];
+
+/* the GPU split per frame: a timestamp wherever the work changes between the scene (the game's draws), EFB
+ * copies into textures, the picture options (bloom, grading) and the upscale / present (the XFB copy with FSR,
+ * the overlay). Marks from 4096 + slot * 2048 in g_ts; each one's label is the part that ends there. A frame
+ * with more changes than GS_MAX is left out of the split (counted). */
+#define GS_MAX 128
+#define GS_BASE 4096
+static uint8_t g_gs_lab[2][GS_MAX];
+static unsigned g_gs_n[2];
+static int g_gs_over[2];
+static int g_gs_part;              /* the part being recorded now */
+static double g_gs_ms[GPU_PARTS];  /* for the [deko3d] line */
+static unsigned g_gs_frames, g_gs_overs;
+static void gs_stamp(unsigned n) {
+    dkCmdBufReportCounter(g_cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(g_ts) + GS_BASE + g_slot * (GS_MAX * 16) + n * 16);
+}
+static void gs_begin(void) {
+    g_gs_n[g_slot] = 1;
+    g_gs_over[g_slot] = 0;
+    g_gs_lab[g_slot][0] = 0xFF;
+    gs_stamp(0);
+    g_gs_part = GPU_PART_SCENE;
+}
+static void gs_mark(int part) {  /* the work from here on is `part` */
+    if (part == g_gs_part) return;
+    unsigned n = g_gs_n[g_slot];
+    if (n >= GS_MAX - 1) {  /* the last mark is kept for gs_end */
+        g_gs_over[g_slot] = 1;
+        g_gs_part = part;
+        return;
+    }
+    gs_stamp(n);
+    g_gs_lab[g_slot][n] = (uint8_t)g_gs_part;
+    g_gs_n[g_slot] = n + 1;
+    g_gs_part = part;
+}
+static void gs_end(void) {
+    unsigned n = g_gs_n[g_slot];
+    if (n >= GS_MAX) return;
+    gs_stamp(n);
+    g_gs_lab[g_slot][n] = (uint8_t)g_gs_part;
+    g_gs_n[g_slot] = n + 1;
+}
+/* the slot's last frame is done: its split */
+static void gs_collect(void) {
+    unsigned n = g_gs_n[g_slot];
+    if (n < 2) return;
+    if (g_gs_over[g_slot]) { g_gs_overs++; return; }
+    volatile uint64_t* t = (volatile uint64_t*)((uint8_t*)dkMemBlockGetCpuAddr(g_ts) + GS_BASE + g_slot * (GS_MAX * 16));
+    double part[GPU_PARTS] = {0};
+    for (unsigned i = 1; i < n; i++) {
+        uint8_t lab = g_gs_lab[g_slot][i];
+        if (lab >= GPU_PARTS || t[i * 2 + 1] < t[i * 2 - 1]) continue;
+        part[lab] += (double)dkTimestampToNs(t[i * 2 + 1] - t[i * 2 - 1]);
+    }
+    for (int k = 0; k < GPU_PARTS; k++) {
+        g_tot_part_ns[k] += (uint64_t)part[k];
+        g_gs_ms[k] += part[k] / 1e6;
+    }
+    g_tot_split_frames++;
+    g_gs_frames++;
+}
+
+void render_perf_totals(PerfTotals* t) {
+#define LD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+    t->shown = LD(g_tot_shown);
+    t->rt_frames = LD(g_tot_frames);
+    t->rt_busy_ns = LD(g_tot_busy_ns);
+    t->rt_gpu_wait_ns = LD(g_tot_gpu_wait_ns);
+    t->gpu_frames = LD(g_tot_gpu_frames);
+    t->gpu_ns = LD(g_tot_gpu_ns);
+    for (int k = 0; k < GPU_PARTS; k++) t->gpu_part_ns[k] = LD(g_tot_part_ns[k]);
+    t->gpu_split_frames = LD(g_tot_split_frames);
+    t->prims = LD(g_tot_prims);
+    t->frag = LD(g_tot_frag);
+    t->tex_uploads = LD(g_tot_uploads);
+    t->tex_upload_bytes = LD(g_tot_upload_bytes);
+#undef LD
+}
 double platform_gpu_frame_ms(void) { return g_gpu_ms_avg; }
 
 
@@ -330,6 +415,8 @@ static int tex_prepare(int id) {
         g_stage_off = (g_stage_off + bytes + 255) & ~255u;
         g_upload_bytes += bytes;
         g_last_upload += bytes;
+        g_tot_uploads++;
+        g_tot_upload_bytes += bytes;
         t->gen = gt->gen;
     }
     return (int)t->slot;
@@ -395,7 +482,7 @@ static void dk_setup(void) {
     rt_log("[deko3d] %d specialized fragment shaders%s", GX_SPEC_COUNT, g_spec_on ? "" : " (off: SR_NOSPEC)");
 
     for (int i = 0; i < 2; i++) g_slots[i] = block(SLOT_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    g_ts = block(4096, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    g_ts = block(GS_BASE + 2 * GS_MAX * 16, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     g_images = block(IMAGE_POOL, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
     g_free_list = malloc(sizeof *g_free_list);
     g_free_list->off = 0; g_free_list->size = IMAGE_POOL; g_free_list->next = NULL;
@@ -446,6 +533,10 @@ static void dk_setup(void) {
         DkImageView ov;
         dkImageViewDefaults(&ov, &g_ov_image);
         dkImageDescriptorInitialize(&descriptors()[OVERLAY_SLOT], &ov, false, false);
+    }
+    {   /* the picture kept while the port menu pauses the game (3.5 MB of the image pool) */
+        uint32_t o3, sz3;
+        make_image(&g_pause_img, &o3, &sz3, FB_W, FB_H, DkImageFlags_Usage2DEngine, DkImageFormat_RGBA8_Unorm);
     }
 
     /* the 1x1 white dummy texture in descriptor slot 0 */
@@ -746,6 +837,7 @@ static void post_process(int in_race, const GxUniforms* cur) {
     int grade = grade_wanted() && !AB_NOGRADE;
     if (bloom <= 0.0f && !grade) return;
     g_ab_posts++;
+    gs_mark(GPU_PART_PICTURE);
     pt_mark(PT_START);
     /* bloom and grading together: one pass draws both (vk_bloom_grade.frag) instead of the bloom mix + grading */
     int combined = bloom > 0.0f && grade && !AB_OLDPP;
@@ -1159,6 +1251,86 @@ static void slot_reclaim(unsigned slot) {
     g_nretired[slot] = 0;
 }
 
+/* ---- the port menu's pause (platform_switch.c): the game holds at its frame end and sends no frames, so the
+ * render thread draws the menu itself, over the game's last picture, about 30 times a second ---- */
+static int g_last_fb = -1;           /* the swapchain image presented last */
+static uint64_t g_last_present_ns;   /* when (game frames and pause frames) */
+static int g_pause_pic_ok;           /* g_pause_img holds the game's picture without the overlay */
+static unsigned long long g_pause_frames;
+/* execute(): a game frame finished while paused; its picture before the overlay is drawn over it */
+static void pause_capture(void) {
+    DkImageView fv, pv;
+    dkImageViewDefaults(&fv, &g_fb[g_fb_slot]);
+    dkImageViewDefaults(&pv, &g_pause_img);
+    DkImageRect r = {0, 0, 0, FB_W, FB_H, 1};
+    bar(DkBarrier_Full, 0);  /* the picture is complete (draws and the XFB copy's blit) */
+    dkCmdBufBlitImage(g_cmd, &fv, &r, &pv, &r, 0, 0);
+    g_pause_pic_ok = 1;
+}
+static void pause_present(void) {
+    slot_reclaim(g_slot);  /* this slot's last frame is done with its memory */
+    g_ts_valid[g_slot] = 0;  /* no GPU timing for a pause frame */
+    g_pt_n[g_slot] = 0;
+    g_gs_n[g_slot] = 0;
+    g_st_valid = 0;
+    DkMemBlock mem = g_slots[g_slot];
+    uint8_t* cpu = (uint8_t*)dkMemBlockGetCpuAddr(mem);
+    DkGpuAddr gpu = dkMemBlockGetGpuAddr(mem);
+    dkCmdBufClear(g_cmd);
+    dkCmdBufAddMemory(g_cmd, mem, 0, SLOT_CMD);
+    dkCmdBufBindImageDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_desc), MAX_IMAGES);
+    dkCmdBufBindSamplerDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_desc) + MAX_IMAGES * sizeof(DkImageDescriptor), NUM_SAMPLERS);
+    g_vtx_off = g_stage_off = 0;
+    bar(DkBarrier_Full, DkInvalidateFlags_Image);  /* the frames already queued are done with the pictures */
+    DkImageRect r = {0, 0, 0, FB_W, FB_H, 1};
+    DkImageView pv;
+    dkImageViewDefaults(&pv, &g_pause_img);
+    if (!g_pause_pic_ok && g_last_fb >= 0) {
+        /* no game frame came after the pause began: the picture on screen now (drawn before the menu opened, so
+         * without it; the frame rate counter or a banner, if shown, stays in it) */
+        DkImageView lv;
+        dkImageViewDefaults(&lv, &g_fb[g_last_fb]);
+        dkCmdBufBlitImage(g_cmd, &lv, &r, &pv, &r, 0, 0);
+        g_pause_pic_ok = 1;
+    }
+    g_fb_slot = dkQueueAcquireImage(g_queue, g_swap);
+    DkImageView fv;
+    dkImageViewDefaults(&fv, &g_fb[g_fb_slot]);
+    bar(DkBarrier_Full, 0);
+    if (g_pause_pic_ok) {
+        dkCmdBufBlitImage(g_cmd, &pv, &r, &fv, &r, 0, 0);
+    } else {
+        DkImageView const* targets[1] = {&fv};
+        dkCmdBufBindRenderTargets(g_cmd, targets, 1, NULL);
+        DkScissor full = {0, 0, FB_W, FB_H};
+        dkCmdBufSetScissors(g_cmd, 0, &full, 1);
+        float black[4] = {0, 0, 0, 1};
+        dkCmdBufClearColor(g_cmd, 0, DkColorMask_RGBA, black);
+    }
+    draw_overlay(cpu, gpu);
+    dkQueueSubmitCommands(g_queue, dkCmdBufFinishList(g_cmd));
+    dkQueuePresentImage(g_queue, g_swap, g_fb_slot);
+    g_last_fb = g_fb_slot;
+    g_fb_slot = -1;
+    dkQueueSignalFence(g_queue, &g_slot_fence[g_slot], true);
+    g_slot_fenced[g_slot] = 1;
+    dkQueueFlush(g_queue);
+    g_nretired[g_slot] = 0;
+    g_slot ^= 1;
+    g_last_present_ns = platform_now_ns();
+    if (!g_pause_frames++) rt_log("[menu] drawing the menu over the paused game's last picture%s", g_pause_pic_ok ? "" : " (none: black)");
+}
+/* render thread, between game frames */
+static void pause_tick(void) {
+    if (!(rt_pause_bits() & RT_PAUSE_MENU)) {
+        g_pause_pic_ok = 0;
+        g_pause_frames = 0;
+        return;
+    }
+    if (g_last_fb < 0 || platform_now_ns() - g_last_present_ns < 33000000ull) return;
+    pause_present();
+}
+
 static void execute(GxFrame* f) {
     g_st_valid = 0;  /* a new command list */
     uint64_t t_start = armGetSystemTick();
@@ -1196,7 +1368,13 @@ static void execute(GxFrame* f) {
         g_gpu_ns_sum += g_gpu_frame_ns;
         if (g_gpu_frame_ns > g_gpu_ns_max) g_gpu_ns_max = g_gpu_frame_ns;
         g_gpu_n++;
+        g_tot_gpu_frames++;
+        g_tot_gpu_ns += g_gpu_frame_ns;
+        g_tot_prims += (uint64_t)pr;
+        g_tot_frag += (uint64_t)fs;
+        gs_collect();
     }
+    g_gs_n[g_slot] = 0;
     g_pt_n[g_slot] = 0;
     g_s = settings_internal_scale();
     g_s_sum += g_s;
@@ -1236,6 +1414,7 @@ static void execute(GxFrame* f) {
     g_ts_mode[g_slot] = g_ab_mode;
     if (g_ab_on == 3) dkCmdBufTiledCacheOp(g_cmd, AB_TILED ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
     for (int k = 0; k < 4; k++) dkCmdBufReportCounter(g_cmd, k_counters[k], ts_gpu + k * 32);
+    gs_begin();
     g_vtx_off = g_stage_off = 0;
 
     /* vertices */
@@ -1345,6 +1524,7 @@ static void execute(GxFrame* f) {
         if (ipost < npost && i > post_at[ipost]) {
             ipost++;
             post_process(f->in_race, cur);
+            gs_mark(GPU_PART_SCENE);
         }
         const GxCmd* c = &f->cmds[i];
         switch (c->type) {
@@ -1385,8 +1565,10 @@ static void execute(GxFrame* f) {
             break;
         case GXC_COPY:
             if (cur) {
+                gs_mark(c->copy[4] ? GPU_PART_PRESENT : GPU_PART_COPY);
                 efb_copy(c, cur);
                 apply_state(cur);
+                gs_mark(GPU_PART_SCENE);
             }
             break;
         case GXC_TEXBLIT: {  /* an EFB copy into the top left of a larger copy texture (gx_render.h) */
@@ -1410,15 +1592,19 @@ static void execute(GxFrame* f) {
             dkImageViewDefaults(&sv, &s->image);
             dkImageViewDefaults(&dv, &d->image);
             DkImageRect sr = {0, 0, 0, sw, sh, 1}, dr = {0, 0, 0, dw, dh, 1};
+            gs_mark(GPU_PART_COPY);
             bar(DkBarrier_Primitives, 0);
             dkCmdBufBlitImage(g_cmd, &sv, &sr, &dv, &dr, sw == dw && sh == dh ? 0 : DkBlitFlag_FilterLinear, 0);
             bar(DkBarrier_Primitives, DkInvalidateFlags_Image);
+            gs_mark(GPU_PART_SCENE);
             break;
         }
         default: break;
         }
     }
     if (g_fb_slot >= 0) {
+        gs_mark(GPU_PART_PRESENT);
+        if (rt_pause_bits() & RT_PAUSE_MENU) pause_capture();  /* the picture without the menu, for pause frames */
         g_menu_shot |= overlay_take_screenshot_request();
         draw_overlay(cpu, gpu);
         /* screenshots show what the screen shows (the menu's own "Save screenshot" closes it first) */
@@ -1427,11 +1613,15 @@ static void execute(GxFrame* f) {
         bar(DkBarrier_Fragments, 0);
         shot_request(&fv);
     }
+    gs_end();
     for (int k = 0; k < 4; k++) dkCmdBufReportCounter(g_cmd, k_counters[k], ts_gpu + k * 32 + 16);
     g_ts_valid[g_slot] = 1;
     dkQueueSubmitCommands(g_queue, dkCmdBufFinishList(g_cmd));
     if (g_fb_slot >= 0) {
         dkQueuePresentImage(g_queue, g_swap, g_fb_slot);
+        g_last_fb = g_fb_slot;
+        g_last_present_ns = platform_now_ns();
+        g_tot_shown++;
         g_fb_slot = -1;
     }
     /* the GPU runs this frame while the next one is recorded into the other slot: the slot's fence
@@ -1450,6 +1640,9 @@ static void execute(GxFrame* f) {
     /* render-thread cost per frame (recording, plus waiting for the GPU to free a slot) */
     uint64_t busy = armGetSystemTick() - t_start;
     g_busy_ticks += busy;
+    g_tot_frames++;
+    g_tot_busy_ns += armTicksToNs(busy);
+    g_tot_gpu_wait_ns += armTicksToNs(g_last_gpu);
     if (armTicksToNs(busy) > 50000000ull)
         rt_log("[hitch] render thread: a frame took %.0f ms (%.0f ms waiting for the GPU), %u KB of texture uploads",
                armTicksToNs(busy) / 1e6, armTicksToNs(g_last_gpu) / 1e6, g_last_upload >> 10);
@@ -1463,6 +1656,15 @@ static void execute(GxFrame* f) {
                "%.0f fragment shader runs, %.0f primitives",
                g_gpu_ns_sum / n / 1e6, g_gpu_ns_max / 1e6, g_s_sum / 120, g_cnt_sum[0] / n, g_cnt_sum[1] / n, g_cnt_sum[2] / n);
         g_cnt_sum[0] = g_cnt_sum[1] = g_cnt_sum[2] = 0;
+        if (g_gs_frames || g_gs_overs) {
+            double gn = g_gs_frames ? (double)g_gs_frames : 1.0;
+            rt_log("[deko3d]   GPU split ms/frame: scene %.2f, EFB copies %.2f, picture options %.2f, upscale / present %.2f "
+                   "(%u frames measured, %u with too many parts left out)", g_gs_ms[GPU_PART_SCENE] / gn,
+                   g_gs_ms[GPU_PART_COPY] / gn, g_gs_ms[GPU_PART_PICTURE] / gn, g_gs_ms[GPU_PART_PRESENT] / gn, g_gs_frames,
+                   g_gs_overs);
+            memset(g_gs_ms, 0, sizeof g_gs_ms);
+            g_gs_frames = g_gs_overs = 0;
+        }
         if (!g_ab_on) pt_log(0, "");
         g_gpu_ns_sum = g_gpu_ns_max = 0;
         g_gpu_n = 0;
@@ -1522,6 +1724,7 @@ static int render_thread(void* arg) {
             mtx_unlock(&g_lock);
             input_pump();
             if (!appletMainLoop()) exit(0);
+            pause_tick();  /* the port menu over the paused game */
             mtx_lock(&g_lock);
             if (!g_pending) {
                 struct timespec ts;

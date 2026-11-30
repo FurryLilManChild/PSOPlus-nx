@@ -303,6 +303,7 @@ static int vi_thread(void* arg) {
                 mtx_unlock(&g_det_lock);
             }
             if (left <= 0) break;
+            if (rt_clock_held()) { platform_sleep_ns(5000000); continue; }  /* paused: the field does not come closer */
             struct timespec ts = {0, (long)(left * 2000 / 81)};
             int ai_det_pending(void);
             long cap = g_det_waiting && ai_det_pending() ? 100000 : 2000000;  /* audio interrupts owed: check often */

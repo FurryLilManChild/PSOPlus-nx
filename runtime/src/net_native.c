@@ -437,6 +437,10 @@ static void refresh_ipconfig(const char* when) {
            IP4(g_cfg.gateway));
 }
 
+/* online now: from the game's network library start (hle_net_stack_init) to its shutdown (hle_net_stack_term);
+ * the port menu does not pause the game then (platform_switch.c). Any thread. */
+int net_session_active(void) { return __atomic_load_n(&g_sess.active, __ATOMIC_RELAXED); }
+
 static void session_end(const char* when) {
     if (!g_sess.active) return;
     g_sess.active = 0;

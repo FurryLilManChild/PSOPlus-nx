@@ -252,6 +252,7 @@ static int ai_thread(void* arg) {
         for (;;) {
             int64_t left = (int64_t)(next - rt_ticks());
             if (left <= 0) break;
+            if (rt_clock_held()) { platform_sleep_ns(5000000); continue; }  /* paused: no audio time passes */
             platform_sleep_ns((uint64_t)left * 2000 / 81);
         }
         audio_submit(g_ai_start, bytes);

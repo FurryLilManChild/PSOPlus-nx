@@ -6,7 +6,9 @@
  *   *.rvz, *.wia        a Dolphin image instead: converted once to <name>.iso at the first start
  *                       (disc_convert_switch.c; <name>.iso.part while it is written)
  *   saves/card_a.raw    memory card in slot A (created formatted on first start)
- *   psoplus.log     log of the last session
+ *   logs/psoplus-NNN.log      the session log, one numbered set per launch (the last 10 kept)
+ *   logs/psoplus-NNN.err.log  a fatal error's message and anything written to stdout (empty after a clean run)
+ *   psoplus.log         a copy of the current session's log (psoplus.prev.log: the session before)
  *
  * Guest memory follows SwitchWakerHD (runtime/src/platform/core_switch.cpp): Horizon commits every
  * mapping, so a code-memory region is reserved for the whole physical window and only MEM1 (+ the
@@ -14,6 +16,7 @@
  * svcMapProcessCodeMemory, available when the Homebrew Menu runs in title mode (hold R while
  * starting a game); otherwise svcMapMemory into the stack region is used. */
 #include <dirent.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -25,7 +28,9 @@
 
 #include "chat_kbd.h"
 #include "net_native.h"
+#include "perf_diag.h"
 #include "runtime.h"
+#include "settings.h"
 
 #define BASE_DIR "sdmc:/switch/psoplus"
 
@@ -245,9 +250,13 @@ void platform_clock_release_at_exit(void) {
  * files, sockets, the guest memory mappings) without running any library teardown. The system then
  * returns to HOME, as after closing the game there. No atexit handlers run (they never did after abort):
  * the memory card file is written by exi.c's writer half a second after the game's last card write. */
+extern FILE* g_log_mirror;  /* log.c */
+extern FILE* g_log_err;
 _Noreturn void platform_fatal_exit(void) {
     fflush(stderr);
     fsync(fileno(stderr));
+    if (g_log_mirror) { fflush(g_log_mirror); fsync(fileno(g_log_mirror)); }
+    if (g_log_err) { fflush(g_log_err); fsync(fileno(g_log_err)); }
     svcExitProcess();
     __builtin_unreachable();
 }
@@ -458,6 +467,67 @@ void platform_clocks_str(char* out, size_t n) {
              appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
 }
 
+/* the numbered log set (perf_diag.c logset_*): logs/psoplus-NNN.log becomes stderr and psoplus-NNN.err.log
+ * stdout; the sets older than the last 10 are deleted first. Returns NNN, or 0 when the log cannot be opened
+ * there (note says why; the caller then writes psoplus.log alone, as before this build). */
+#define LOG_DIR BASE_DIR "/logs"
+#define LOG_SETS_KEPT 10
+static unsigned logs_open(char* note, size_t n) {
+    mkdir(LOG_DIR, 0777);
+    static unsigned nums[4096], del[4096];
+    size_t nn = 0, nd = 0;
+    DIR* d = opendir(LOG_DIR);
+    if (!d) {
+        snprintf(note, n, "the folder %s cannot be opened (errno %d)", LOG_DIR, errno);
+        return 0;
+    }
+    struct dirent* e;
+    while ((e = readdir(d)) && nn < sizeof nums / sizeof nums[0]) {
+        unsigned v;
+        if (logset_parse_name(e->d_name, &v)) nums[nn++] = v;
+    }
+    unsigned next = logset_plan(nums, nn, LOG_SETS_KEPT, del, sizeof del / sizeof del[0], &nd);
+    unsigned removed = 0, failed = 0;
+    if (nd) {  /* each file whose number is in the list, whatever its digits */
+        rewinddir(d);
+        static char names[64][300];
+        size_t nnames;
+        do {  /* removing while reading a FAT directory can skip entries: collect a batch, remove it, read again */
+            nnames = 0;
+            rewinddir(d);
+            while ((e = readdir(d)) && nnames < 64) {
+                unsigned v;
+                if (!logset_parse_name(e->d_name, &v)) continue;
+                for (size_t i = 0; i < nd; i++)
+                    if (del[i] == v) { snprintf(names[nnames++], sizeof names[0], LOG_DIR "/%s", e->d_name); break; }
+            }
+            for (size_t i = 0; i < nnames; i++) {
+                if (remove(names[i])) failed++;
+                else removed++;
+            }
+        } while (nnames == 64 && !failed);
+    }
+    closedir(d);
+    char path[96];
+    snprintf(path, sizeof path, LOG_DIR "/psoplus-%03u.log", next);
+    if (!freopen(path, "w", stderr)) {
+        snprintf(note, n, "%s cannot be opened (errno %d)", path, errno);
+        return 0;
+    }
+    snprintf(path, sizeof path, LOG_DIR "/psoplus-%03u.err.log", next);
+    if (freopen(path, "w", stdout)) {
+        static char errbuf[4096];
+        setvbuf(stdout, errbuf, _IOLBF, sizeof errbuf);
+        g_log_err = stdout;
+    }
+    if (nd)
+        snprintf(note, n, "%zu older log files found, %u deleted (sets %u to %u)%s", nn, removed, del[0], del[nd - 1],
+                 failed ? ", some could NOT be deleted" : "");
+    else
+        snprintf(note, n, "%zu older log files found, none deleted", nn);
+    return next;
+}
+
 void platform_init(void) {
     appletHook(&g_hook, applet_hook, NULL);  /* before the render thread runs appletMainLoop */
     mkdir(BASE_DIR, 0777);
@@ -465,11 +535,23 @@ void platform_init(void) {
     /* the previous session's log is kept (a relaunch would otherwise erase it) */
     remove(BASE_DIR "/psoplus.prev.log");
     rename(BASE_DIR "/psoplus.log", BASE_DIR "/psoplus.prev.log");
-    if (!freopen(BASE_DIR "/psoplus.log", "w", stderr)) return;
+    char note[512];
+    unsigned num = logs_open(note, sizeof note);
+    if (!num && !freopen(BASE_DIR "/psoplus.log", "w", stderr)) return;  /* no numbered log: psoplus.log, as before */
     static char logbuf[64 * 1024];
     setvbuf(stderr, logbuf, _IOFBF, sizeof logbuf);  /* flushed by rt_log at most once a second */
+    if (num) {
+        g_log_mirror = fopen(BASE_DIR "/psoplus.log", "w");
+        static char mirrorbuf[64 * 1024];
+        if (g_log_mirror) setvbuf(g_log_mirror, mirrorbuf, _IOFBF, sizeof mirrorbuf);
+    }
     extern const char g_build_version[], g_port_version[];  /* build/<target>/gen/version.c (tools/write_version.py) */
     rt_log("[switch] PSO Episode I and II Plus native port %s (build %s); log started", g_port_version, g_build_version);
+    if (num)
+        rt_log("[log] this session: logs/psoplus-%03u.log (errors: logs/psoplus-%03u.err.log%s), copied to psoplus.log%s; %s",
+               num, num, g_log_err ? "" : ", NOT opened", g_log_mirror ? "" : " (NOT opened: the copy is missing)", note);
+    else
+        rt_log("[log] this session: psoplus.log only; %s", note);
     /* debugging switches (SR_WATCHDOG, ...) as KEY=VALUE lines in env.txt, there being no environment */
     FILE* f = fopen(BASE_DIR "/env.txt", "r");
     if (f) {
@@ -558,6 +640,42 @@ int platform_text_input(const char* header, char* out, size_t n) {
         return 0;
     }
     return 1;
+}
+
+/* ---- the port menu pauses the game (offline) ----
+ * input_hid.c calls this after every controller poll (render thread) with the menu's state. Offline, opening
+ * the menu pauses the game: rt_pause_set (frame_pacing.c) stops the guest time base at once (no retraces,
+ * alarms, audio DMA or disc completions fall due) and holds the game thread at its next frame end, between two
+ * frames; the audio fades to silence (audio_switch.c); the render thread draws the menu over the last picture
+ * (render_deko.c pause_tick). Closing it releases all of that, and the time base carries on from where it
+ * stopped, so the game sees no time pass and nothing catches up. Online (the game's network library started,
+ * net_native.c) the game keeps running, as before: the server and the other players do not wait. HOME and
+ * sleep work as always (the render thread keeps running appletMainLoop). */
+static int g_menu_state = -1;  /* the menu's last state seen: -1 unknown, 0 closed, 1 open */
+static int g_menu_paused;
+static uint64_t g_menu_pause_t0;
+void platform_menu_pause_sync(int open) {
+    open = open != 0;
+    if (open == g_menu_state) return;
+    g_menu_state = open;
+    if (open) {
+        if (net_session_active()) {
+            rt_log("[menu] game keeps running (online)");
+            return;
+        }
+        g_menu_paused = 1;
+        g_menu_pause_t0 = platform_now_ns();
+        platform_audio_pause(1);
+        rt_pause_set(RT_PAUSE_MENU, 1);
+        rt_log("[menu] game paused (offline)");
+    } else if (g_menu_paused) {
+        g_menu_paused = 0;
+        int held = rt_pause_held();  /* the game thread reached its frame end during the pause */
+        rt_pause_set(RT_PAUSE_MENU, 0);
+        platform_audio_pause(0);
+        rt_log("[menu] game resumed after %.1f s%s", (platform_now_ns() - g_menu_pause_t0) / 1e9,
+               held ? "" : " (the game thread had not reached a frame end: it was loading or waiting; its time stood still)");
+    }
 }
 
 const char* platform_save_path(void) { return getenv("SR_CARD") ? getenv("SR_CARD") : BASE_DIR "/saves/card_a.raw"; }
@@ -710,12 +828,24 @@ void mem_init(void) {
     if (!(code && try_window(1)) && !try_window(0)) rt_fatal("cannot map guest memory");
 }
 
-/* Sampling profiler (SR_PROFILE=1 in env.txt): a thread on core 2 reads g_ppc_cur_fn, the guest
- * function entered last on the game core or a PROF_* tag for runtime work, every millisecond, and
- * logs the 30 most frequent every 10 seconds. A sample is charged to the last function entered, so a
- * caller's own code after a call returns counts for the callee: a leaf-heavy approximation, enough
- * to see where the time goes on the hardware (the desktop build samples real instruction
- * pointers, platform/host/profile_win.c). */
+/* ---- the game-thread profiler and the slow-second reports (always on) ----
+ * A thread on core 2 reads g_ppc_cur_fn, the guest function entered last on the game core (or a PROF_* tag for
+ * runtime work), and g_ppc_cur_lr, its return address, every millisecond. A sample is charged to the last
+ * function entered, so a caller's own code after a call returns counts for the callee: the return address
+ * shown with each function names the caller whose code that may be (the desktop build samples real
+ * instruction pointers, platform/host/profile_win.c; charging the caller properly needs a hook at every
+ * function return in the generated code, not done).
+ * Once a second the same thread reads the running totals (perf_diag.h PerfTotals) and classifies the second by
+ * the frames shown on screen (perf_diag.c slow_second): under 28 is slow. The second's samples go to the slow
+ * or the normal tables. Logged:
+ *   [slow]          one line per slow second and for the second after it: the whole breakdown (at most 900)
+ *   [slow] stretch  when a stretch of slow seconds begins and ends (3 seconds in a row not slow)
+ *   [profile-slow]  top 25 functions of the slow samples, at each stretch's end and every 10 s while there are
+ *                   any; the top 5 vertex formats by decode time in those seconds
+ *   [profile-session] every 60 s and at a clean exit: slow-second counts and the sampler's own CPU time, the
+ *                   whole session's slow samples (top 25; not repeated while unchanged), the normal ones (top 15,
+ *                   every 5 minutes and at exit) for comparison
+ * SR_PROFILE=1 (env.txt) also gives the old report of all samples every 10 s. */
 #define PROF_BUCKETS 16384u
 static struct { uint32_t fn, lr, count; } g_prof[PROF_BUCKETS];
 static uint32_t g_prof_samples, g_prof_overflow;
@@ -760,22 +890,264 @@ static void prof_report(void) {
     g_prof_samples = g_prof_overflow = 0;
 }
 
+static void prof_old_add(uint32_t fn, uint32_t lr) {
+    uint32_t h = ((fn ^ (lr * 31u)) * 2654435761u) >> 18;
+    for (uint32_t probe = 0;; probe++) {
+        uint32_t i = (h + probe) & (PROF_BUCKETS - 1);
+        if (g_prof[i].fn == fn && g_prof[i].lr == lr && g_prof[i].count) { g_prof[i].count++; break; }
+        if (!g_prof[i].count) { g_prof[i].fn = fn; g_prof[i].lr = lr; g_prof[i].count = 1; break; }
+        if (probe == 64) { g_prof_overflow++; break; }
+    }
+    g_prof_samples++;
+}
+
+/* the slow / normal tables (perf_diag.h ProfTable); g_ps_lock: the sampler thread and the exit report */
+#define PS_SEC 2048u
+#define PS_BIG 16384u
+static ProfEntry g_ps_sec_e[PS_SEC], g_ps_win_e[PS_BIG], g_ps_ses_e[PS_BIG], g_ps_norm_e[PS_BIG], g_ps_scratch[PS_BIG];
+static ProfTable g_ps_sec, g_ps_win, g_ps_ses, g_ps_norm;
+static Mutex g_ps_lock;
+static SlowState g_slow;
+static LineCap g_slow_cap = {900, 0, 0}, g_prof_cap = {150, 0, 0};
+static PerfTotals g_pt_prev;
+static uint64_t g_pt_prev_ns, g_ps_t0_ns;
+static unsigned g_ps_pause_gen;
+static int g_ps_started;
+static uint64_t g_sampler_cpu_ns;  /* the sampler thread's own CPU time (rt_thread_cpu_ns), last read */
+/* vertex formats: the totals last second, and their growth in slow seconds (this window, the session) */
+static VtxFmtTotals g_vf_prev[VFMT_SLOTS], g_vf_now[VFMT_SLOTS];
+static unsigned g_vf_prev_n;
+static struct { uint64_t verts, draws, ticks; } g_vf_win[VFMT_SLOTS], g_vf_ses[VFMT_SLOTS];
+static VtxFmtTotals g_vf_key[VFMT_SLOTS];  /* the layout of each slot (index as in g_vf_now) */
+
+static const char* prof_tag(uint32_t fn) {
+    return fn == PROF_IDLE ? "(guest idle)" : fn == PROF_DRAW ? "(draw processing)" : fn == PROF_PIPE ? "(GX FIFO)"
+         : fn == PROF_SWITCH ? "(thread switch)" : fn == PROF_RESUMED ? "(resumed thread)" : NULL;
+}
+
+static void prof_top_log(const char* tag, const char* what, const ProfTable* t, unsigned k) {
+    if (!t->total) return;
+    static ProfTop top[32];
+    if (k > 32) k = 32;
+    unsigned n = prof_table_top(t, top, k, g_ps_scratch);
+    rt_log("[%s] %s: %llu samples (1 ms each); top %u by last function entered, with its busiest return address "
+           "(the caller; its code after the call is charged to the function) and that address's share:", tag, what,
+           (unsigned long long)t->total, n);
+    for (unsigned i = 0; i < n; i++) {
+        const char* pt = prof_tag(top[i].fn);
+        double pc = 100.0 * top[i].count / (double)t->total, share = top[i].count ? 100.0 * top[i].lr_count / top[i].count : 0;
+        if (pt && top[i].fn != PROF_RESUMED) rt_log("[%s]   %5.1f%%  %s", tag, pc, pt);
+        else if (pt) rt_log("[%s]   %5.1f%%  %s back to %08X (%.0f%%)", tag, pc, pt, top[i].lr, share);
+        else rt_log("[%s]   %5.1f%%  %08X  from %08X (%.0f%%)", tag, pc, top[i].fn, top[i].lr, share);
+    }
+    if (t->lost) rt_log("[%s]   (%llu samples not placed: table full; counted in the total)", tag, (unsigned long long)t->lost);
+}
+
+static void vf_top_log(const char* tag, const char* what, const __typeof__(g_vf_win[0])* acc) {
+    uint64_t all = 0;
+    for (unsigned i = 0; i < VFMT_SLOTS; i++) all += acc[i].ticks;
+    if (!all) return;
+    rt_log("[%s] %s: vertex formats by decode time (GP thread and helper), top 5 of %.1f ms:", tag, what, all / 40500.0);
+    static uint8_t taken[VFMT_SLOTS];
+    memset(taken, 0, sizeof taken);
+    for (int k = 0; k < 5; k++) {
+        uint64_t best = 0;
+        unsigned bi = 0;
+        for (unsigned i = 0; i < VFMT_SLOTS; i++)
+            if (!taken[i] && acc[i].ticks > best) { best = acc[i].ticks; bi = i; }
+        if (!best) break;
+        taken[bi] = 1;
+        char d[256];
+        vtxfmt_describe(&g_vf_key[bi], d, sizeof d);
+        rt_log("[%s]   %5.1f%%  %.1f ms, %llu vertices in %llu draws (%.0f ns/vertex)  %s", tag, 100.0 * best / all,
+               best / 40500.0, (unsigned long long)acc[bi].verts, (unsigned long long)acc[bi].draws,
+               acc[bi].verts ? best * 1e9 / 40500000.0 / acc[bi].verts : 0.0, d);
+    }
+}
+
+/* the window of slow samples (since the last report): logged and emptied */
+static void slow_window_report(const char* what) {
+    if (!g_ps_win.total) return;
+    if (line_cap_take(&g_prof_cap)) {
+        prof_top_log("profile-slow", what, &g_ps_win, 25);
+        vf_top_log("profile-slow", what, g_vf_win);
+    }
+    prof_table_clear(&g_ps_win);
+    memset(g_vf_win, 0, sizeof g_vf_win);
+}
+
+static void session_report(const char* when, int full) {
+    rt_log("[profile-session] %s: %llu slow seconds in %u stretches, %llu normal, %llu not measured (paused, HOME, sleep, "
+           "before the first frame); slow lines written %u, not written %u (cap); profile reports not written %u; "
+           "sampler thread CPU %.1f ms in all",
+           when, g_slow.slow_total, g_slow.stretch_no, g_slow.normal_total, g_slow.skip_total, g_slow_cap.written,
+           g_slow_cap.suppressed, g_prof_cap.suppressed, g_sampler_cpu_ns / 1e6);
+    static uint64_t reported;  /* slow samples at the last full list: unchanged, the list is not repeated */
+    if (full > 1 || g_ps_ses.total != reported) {
+        reported = g_ps_ses.total;
+        prof_top_log("profile-session", "slow seconds, whole session", &g_ps_ses, 25);
+        vf_top_log("profile-session", "slow seconds, whole session", g_vf_ses);
+    }
+    if (full) prof_top_log("profile-session", "normal seconds, whole session (for comparison)", &g_ps_norm, 15);
+}
+
+static void perf_exit_report(void) {
+    if (!g_ps_started) return;
+    mutexLock(&g_ps_lock);
+    if (g_slow.in_stretch) slow_window_report("slow stretch still under way at exit");
+    else slow_window_report("slow seconds since the last report");
+    session_report("at exit", 2);
+    mutexUnlock(&g_ps_lock);
+}
+
+static PerfTotals perf_read(void) {
+    PerfTotals t;
+    memset(&t, 0, sizeof t);
+    pace_perf_totals(&t);
+    gx_perf_totals(&t);
+    render_perf_totals(&t);
+    return t;
+}
+
+/* the one-line breakdown of a slow second (or the one after it) */
+static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed_ns, double now_s, int kind) {
+    const double tk = 1.0 / 40500.0;  /* ticks -> ms */
+    double fps = slow_fps((unsigned)(b->shown - a->shown), elapsed_ns);
+    double flips = (double)(b->flips - a->flips), gpf = (double)(b->gp_frames - a->gp_frames);
+    double rtf = (double)(b->rt_frames - a->rt_frames), gpuf = (double)(b->gpu_frames - a->gpu_frames);
+    double spf = (double)(b->gpu_split_frames - a->gpu_split_frames);
+    double fl = flips > 0 ? flips : 1, gp = gpf > 0 ? gpf : 1, rt = rtf > 0 ? rtf : 1, gu = gpuf > 0 ? gpuf : 1, sp = spf > 0 ? spf : 1;
+    double work = (b->work_ns - a->work_ns) / 1e6 / fl, idle = (b->idle_ticks - a->idle_ticks) * tk / fl;
+    double busy = (b->gp_busy - a->gp_busy) * tk / gp;
+    double draw = (b->gp_draw - a->gp_draw) * tk / gp, take = (b->gp_take_wait - a->gp_take_wait) * tk / gp;
+    double drawx = draw > take ? draw - take : 0, parse = busy > drawx ? busy - drawx : 0;
+    double dec = (b->gp_dec - a->gp_dec) * tk / gp, decw = (b->gp_dec_wait - a->gp_dec_wait) * tk / gp;
+    double helper = (b->gp_helper - a->gp_helper) * tk / gp, state = (b->gp_state - a->gp_state) * tk / gp;
+    double tex = (b->gp_tex - a->gp_tex) * tk / gp, gpwait = (b->gp_wait - a->gp_wait) * tk / gp;
+    double rbusy = (b->rt_busy_ns - a->rt_busy_ns) / 1e6 / rt, rwait = (b->rt_gpu_wait_ns - a->rt_gpu_wait_ns) / 1e6 / rt;
+    double gpu = (b->gpu_ns - a->gpu_ns) / 1e6 / gu;
+    double part[GPU_PARTS];
+    for (int k = 0; k < GPU_PARTS; k++) part[k] = (b->gpu_part_ns[k] - a->gpu_part_ns[k]) / 1e6 / sp;
+    /* the largest per-frame time of the four stages (each runs on its own core or the GPU, in parallel) */
+    const char* names[4] = {"game thread", "GP thread", "render thread", "GPU"};
+    double v[4] = {work, busy, rbusy, gpuf > 0 ? gpu : 0};
+    int lim = 0;
+    for (int k = 1; k < 4; k++) if (v[k] > v[lim]) lim = k;
+    char clk[96];
+    platform_clocks_str(clk, sizeof clk);  /* ", CPU x / GPU y / memory z MHz handheld" */
+    const char* an = pso_area_name(b->area);
+    rt_log("[slow] %.0f s: %.1f fps shown%s | game thread %.1f ms/frame work, guest idle %.1f (%.0f game frames) | "
+           "GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f (waiting for the helper %.1f) + helper "
+           "%.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f (%.0f frames) | "
+           "render thread %.1f ms/frame, waiting for the GPU %.1f | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
+           "options %.1f, upscale / present %.1f | per frame %.0f draws, %.0f vertices, %.0f primitives, %.0f fragment "
+           "shader runs, EFB copies %.1f (from depth %.1f), indirect-texture draws %.1f, Z-texture draws %.1f | this "
+           "second %llu texture uploads (%llu KB), %llu textures decoded, disc %llu KB |%s, internal %.2fx, %s | floor %u, "
+           "area 0x%02X %s (%s) | largest per frame: %s%s",
+           now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", work, idle, flips, busy, parse, dec,
+           decw, helper, state, tex, gpwait, gpf, rbusy, rwait, gpu, part[0], part[1], part[2], part[3],
+           (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,
+           (b->efb_copies - a->efb_copies) / gp, (b->efb_copy_z - a->efb_copy_z) / gp, (b->ind_draws - a->ind_draws) / gp,
+           (b->ztex_draws - a->ztex_draws) / gp, (unsigned long long)(b->tex_uploads - a->tex_uploads),
+           (unsigned long long)((b->tex_upload_bytes - a->tex_upload_bytes) >> 10),
+           (unsigned long long)(b->tex_decodes - a->tex_decodes), (unsigned long long)((b->disc_bytes - a->disc_bytes) >> 10),
+           *clk ? clk + 1 : " clocks unknown", (double)settings_internal_scale(), settings_wide_k() > 1.0f ? "16:9" : "4:3",
+           b->floor, b->area, *an ? an : "no name known", *pso_area_episode(b->area) ? pso_area_episode(b->area) : "?",
+           names[lim], v[lim] > 33.4 ? " (over the 33.3 ms of a 30 fps frame)" : "");
+}
+
+/* once a second, on the sampler thread */
+static void perf_second(void) {
+    uint64_t now = platform_now_ns();
+    PerfTotals cur = perf_read();
+    unsigned vn = gx_vtxfmt_totals(g_vf_now, VFMT_SLOTS);
+    if (!g_pt_prev_ns) {
+        g_pt_prev = cur;
+        g_pt_prev_ns = g_ps_t0_ns = now;
+        memcpy(g_vf_prev, g_vf_now, sizeof g_vf_now);
+        g_vf_prev_n = vn;
+        prof_table_clear(&g_ps_sec);
+        return;
+    }
+    uint64_t elapsed = now - g_pt_prev_ns;
+    unsigned gen = rt_pause_generation();
+    int skip = rt_pause_bits() != 0 || gen != g_ps_pause_gen || appletGetFocusState() != AppletFocusState_InFocus ||
+               g_pt_prev.shown == 0;
+    g_ps_pause_gen = gen;
+    double now_s = (now - g_ps_t0_ns) / 1e9;
+    unsigned ev;
+    mutexLock(&g_ps_lock);
+    int kind = slow_second(&g_slow, (unsigned)(cur.shown - g_pt_prev.shown), elapsed, skip, now_s, &ev);
+    if (ev & EV_STRETCH_BEGIN) {
+        const char* an = pso_area_name(cur.area);
+        rt_log("[slow] stretch %u begins at %.0f s (floor %u, area 0x%02X %s)", g_slow.stretch_no, now_s, cur.floor, cur.area,
+               *an ? an : "no name known");
+    }
+    if ((kind == SEC_SLOW || kind == SEC_RECOVERY) && line_cap_take(&g_slow_cap)) slow_line(&g_pt_prev, &cur, elapsed, now_s, kind);
+    /* the samples of this second, and the vertex formats' growth in it */
+    if (kind == SEC_SLOW) {
+        prof_table_merge(&g_ps_win, &g_ps_sec);
+        prof_table_merge(&g_ps_ses, &g_ps_sec);
+        for (unsigned i = 0; i < vn; i++) {
+            /* a format's index in the copy can change as new ones appear: matched by layout */
+            const VtxFmtTotals* c = &g_vf_now[i];
+            const VtxFmtTotals* p = NULL;
+            for (unsigned j = 0; j < g_vf_prev_n && !p; j++)
+                if (!memcmp(&g_vf_prev[j], c, 6 * sizeof(uint32_t))) p = &g_vf_prev[j];
+            uint64_t dv = c->verts - (p ? p->verts : 0), dd = c->draws - (p ? p->draws : 0), dt = c->ticks - (p ? p->ticks : 0);
+            if (!dt && !dv) continue;
+            /* the accumulators are kept by layout too (g_vf_key) */
+            unsigned k = 0;
+            while (k < VFMT_SLOTS && (g_vf_ses[k].ticks || g_vf_ses[k].verts) && memcmp(&g_vf_key[k], c, 6 * sizeof(uint32_t))) k++;
+            if (k == VFMT_SLOTS) continue;
+            g_vf_key[k] = *c;
+            g_vf_win[k].verts += dv; g_vf_win[k].draws += dd; g_vf_win[k].ticks += dt;
+            g_vf_ses[k].verts += dv; g_vf_ses[k].draws += dd; g_vf_ses[k].ticks += dt;
+        }
+    } else if (kind != SEC_SKIP) {
+        prof_table_merge(&g_ps_norm, &g_ps_sec);
+    }
+    prof_table_clear(&g_ps_sec);
+    if (ev & EV_STRETCH_END) {
+        rt_log("[slow] stretch %u ended at %.0f s: %u slow seconds from %.0f s, %.1f fps on average in them, lowest %.1f",
+               g_slow.stretch_no, now_s, g_slow.stretch_secs, g_slow.stretch_start_s, g_slow.stretch_fps_sum / g_slow.stretch_secs,
+               g_slow.stretch_fps_min);
+        char what[96];
+        snprintf(what, sizeof what, "slow stretch %u (its slow seconds since the last report)", g_slow.stretch_no);
+        slow_window_report(what);
+    }
+    static unsigned secs;
+    secs++;
+    if (secs % 10 == 0) slow_window_report("slow seconds in the last 10 s");
+    if (secs % 60 == 0 && (g_ps_ses.total || g_ps_norm.total)) {
+        uint64_t c = rt_thread_cpu_ns();
+        if (c) g_sampler_cpu_ns = c;
+        session_report("every 60 s", secs % 300 == 0);  /* the normal seconds' list every 5 minutes */
+    }
+    mutexUnlock(&g_ps_lock);
+    g_pt_prev = cur;
+    g_pt_prev_ns = now;
+    memcpy(g_vf_prev, g_vf_now, sizeof g_vf_now);
+    g_vf_prev_n = vn;
+}
+
 static int prof_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    int old = getenv("SR_PROFILE") != NULL;
     uint64_t next_report = armGetSystemTick() + armNsToTicks(10000000000ull);
+    uint64_t next_sec = armGetSystemTick() + armNsToTicks(1000000000ull);
     for (;;) {
         svcSleepThread(1000000);
-        uint32_t fn = g_ppc_cur_fn, lr = fn >= 0xF0000000u ? 0 : g_ppc_cur_lr;
-        uint32_t h = ((fn ^ (lr * 31u)) * 2654435761u) >> 18;
-        for (uint32_t probe = 0;; probe++) {
-            uint32_t i = (h + probe) & (PROF_BUCKETS - 1);
-            if (g_prof[i].fn == fn && g_prof[i].lr == lr && g_prof[i].count) { g_prof[i].count++; break; }
-            if (!g_prof[i].count) { g_prof[i].fn = fn; g_prof[i].lr = lr; g_prof[i].count = 1; break; }
-            if (probe == 64) { g_prof_overflow++; break; }
+        uint32_t fn = g_ppc_cur_fn, lr = fn >= 0xF0000000u && fn != PROF_RESUMED ? 0 : g_ppc_cur_lr;
+        prof_table_add(&g_ps_sec, fn, lr, 1);
+        if (old) prof_old_add(fn, lr);
+        uint64_t t = armGetSystemTick();
+        if (t >= next_sec) {
+            perf_second();
+            next_sec = t + armNsToTicks(1000000000ull);
         }
-        g_prof_samples++;
-        if (armGetSystemTick() >= next_report) {
+        if (old && t >= next_report) {
             prof_report();
             next_report = armGetSystemTick() + armNsToTicks(10000000000ull);
         }
@@ -802,7 +1174,9 @@ static int stall_thread(void* arg) {
         prev = now;
         unsigned long long f = gx_frames_presented();
         int rel_is_linked(void);  /* rel.c: a Sofdec movie (movie.rel) writes the XFB directly, no new frames */
-        if (f != last_frames || appletGetFocusState() != AppletFocusState_InFocus || rel_is_linked()) {
+        uint64_t resumed = rt_pause_last_end_ns();  /* paused by the menu (no frames on purpose), or just resumed */
+        int paused = rt_pause_bits() != 0 || (resumed && platform_now_ns() - resumed < 6000000000ull);
+        if (f != last_frames || appletGetFocusState() != AppletFocusState_InFocus || rel_is_linked() || paused) {
             if (reported && f != last_frames) rt_log("[stall] frames again after %u s", still);
             last_frames = f;
             still = 0;
@@ -823,8 +1197,15 @@ static int stall_thread(void* arg) {
 void profile_register_thread(void) {}
 void profile_start(void) {
     rt_thread_start(stall_thread, NULL);
-    if (!getenv("SR_PROFILE")) return;
-    rt_log("[profile] sampling the game core every 1 ms (SR_PROFILE); reports every 10 s");
+    prof_table_init(&g_ps_sec, g_ps_sec_e, PS_SEC);
+    prof_table_init(&g_ps_win, g_ps_win_e, PS_BIG);
+    prof_table_init(&g_ps_ses, g_ps_ses_e, PS_BIG);
+    prof_table_init(&g_ps_norm, g_ps_norm_e, PS_BIG);
+    g_ps_started = 1;
+    rt_atexit(perf_exit_report);
+    rt_log("[profile] sampling the game core every 1 ms; slow seconds (under %.0f frames shown) get a [slow] line and "
+           "[profile-slow] reports, the session a [profile-session] summary every 60 s and at exit%s", SLOW_FPS,
+           getenv("SR_PROFILE") ? "; SR_PROFILE: all samples every 10 s too" : "");
     rt_thread_start(prof_thread, NULL);
 }
 void profile_dump(void) {}

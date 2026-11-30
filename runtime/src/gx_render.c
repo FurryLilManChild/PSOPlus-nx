@@ -15,6 +15,7 @@
 #include "pso_hud.h"
 #include "pso_wide.h"
 #include "runtime.h"
+#include "perf_diag.h"
 
 void gx_texture_load_tlut(void);
 int gx_texture_lookup(int map);
@@ -46,6 +47,8 @@ static uint64_t g_wait_total, g_tex_total;  /* never reset ([hitch] deltas) */
 uint64_t gx_render_wait_total(void) { return g_wait_total; }  /* read by the GP thread itself (gx_fifo.c) */
 static unsigned long long g_verts_total;  /* vertices emitted (after primitive expansion) */
 static uint64_t g_draw_total;              /* time in gx_draw (decode, state, lookups) */
+static uint64_t g_take_wait_all;           /* frame(): waits for a free frame (inside draw processing as a rule) */
+static uint64_t g_draws_all, g_copies_all, g_copy_z_all, g_ind_all, g_ztex_all;  /* never reset (slow-second lines) */
 static uint64_t g_decode_ticks, g_state_ticks;  /* parts of it: vertex decode, state snapshots ([perf]) */
 static uint64_t g_decode_all, g_state_all, g_decwait_all;  /* the same, never reset, and of the decode the wait
                                                              * for the helper's job in progress ([pace] GP lines) */
@@ -61,7 +64,7 @@ static GxFrame* frame(void) {
     if (!g_frame) {
         uint64_t t = rt_ticks();
         g_frame = render_take_free_frame();
-        { uint64_t d = rt_ticks() - t; g_wait_ticks += d; g_wait_total += d; }
+        { uint64_t d = rt_ticks() - t; g_wait_ticks += d; g_wait_total += d; g_take_wait_all += d; }
         g_frame->ncmds = g_frame->nverts = g_frame->nunis = g_frame->nretired = g_frame->nxchunks = g_frame->nxtabs = 0;
         g_frame->nidx = 0;
         /* the wide screen modes (gx_render.h GX_XR_WIDE_K): one factor for the whole frame */
@@ -436,7 +439,54 @@ static void decode_fast(const uint8_t** pp, const FastPlan* fp, GxVertex* v) {
  * (the GP thread takes the ones not started) before anything that lets the game reuse that memory or
  * hands the frame on: draw done and tokens (gx_fifo.c), the frame's submission, and growing the
  * vertex array. SR_DECODE_HELPER=0 decodes on the GP thread as before. */
-typedef struct DecJob { FastPlan fp; GxVertex* out; uint32_t count, src; } DecJob;
+typedef struct DecJob { FastPlan fp; GxVertex* out; uint32_t count, src, fmt; } DecJob;
+
+/* vertex formats by decode time (perf_diag.h VtxFmtTotals), for the slow-second reports: one slot per attribute
+ * layout (VCD and the draw's VAT), filled by the GP thread; decode time is charged to it from the GP thread
+ * (inline decodes, queueing, jobs it runs itself) and from the helper (its jobs). The last slot takes every
+ * layout past the table. */
+typedef struct {
+    uint32_t key[5], size;
+    _Atomic int used;
+    uint64_t verts, draws, gp_ticks;   /* GP thread */
+    _Atomic uint64_t helper_ticks;     /* the decode helper */
+} VtxFmt;
+static VtxFmt g_vfmt[VFMT_SLOTS];
+static uint32_t vfmt_slot(int vat, uint32_t vertex_size) {
+    uint32_t k[5] = {g_gx.cp[0x50], g_gx.cp[0x60], g_gx.cp[0x70 + vat], g_gx.cp[0x80 + vat], g_gx.cp[0x90 + vat]};
+    static uint32_t last_k[5], last_slot = ~0u;
+    if (last_slot != ~0u && !memcmp(k, last_k, sizeof k)) return last_slot;
+    uint32_t h = (k[0] * 2654435761u ^ k[1] * 40503u ^ k[2] * 2246822519u ^ k[3] * 3266489917u ^ k[4]) % (VFMT_SLOTS - 1);
+    uint32_t slot = VFMT_SLOTS - 1;
+    for (uint32_t p = 0; p < VFMT_SLOTS - 1; p++) {
+        VtxFmt* f = &g_vfmt[(h + p) % (VFMT_SLOTS - 1)];
+        if (!atomic_load_explicit(&f->used, memory_order_relaxed)) {
+            memcpy(f->key, k, sizeof k);
+            f->size = vertex_size;
+            atomic_store_explicit(&f->used, 1, memory_order_release);
+            slot = (h + p) % (VFMT_SLOTS - 1);
+            break;
+        }
+        if (!memcmp(f->key, k, sizeof k)) { slot = (h + p) % (VFMT_SLOTS - 1); break; }
+    }
+    memcpy(last_k, k, sizeof k);
+    last_slot = slot;
+    return slot;
+}
+unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < VFMT_SLOTS && n < max; i++) {
+        VtxFmt* f = &g_vfmt[i];
+        if (i < VFMT_SLOTS - 1 && !atomic_load_explicit(&f->used, memory_order_acquire)) continue;
+        VtxFmtTotals* o = &out[n++];
+        o->vcd_lo = f->key[0]; o->vcd_hi = f->key[1]; o->vat_a = f->key[2]; o->vat_b = f->key[3]; o->vat_c = f->key[4];
+        o->size = f->size;
+        o->verts = __atomic_load_n(&f->verts, __ATOMIC_RELAXED);
+        o->draws = __atomic_load_n(&f->draws, __ATOMIC_RELAXED);
+        o->ticks = __atomic_load_n(&f->gp_ticks, __ATOMIC_RELAXED) + atomic_load_explicit(&f->helper_ticks, memory_order_relaxed);
+    }
+    return n;
+}
 #define DJ_MAX 4096
 #define DJ_BYTES (2u << 20)
 static DecJob* g_dj;
@@ -455,14 +505,17 @@ static int dj_run_one(int helper) {
     do {
         if (i >= atomic_load_explicit(&g_dj_pub, memory_order_acquire)) return 0;
     } while (!atomic_compare_exchange_weak_explicit(&g_dj_next, &i, i + 1, memory_order_acq_rel, memory_order_relaxed));
-    uint64_t t = helper ? rt_ticks() : 0;
+    uint64_t t = rt_ticks();
     const DecJob* j = &g_dj[i];
     const uint8_t* p = g_dj_bytes + j->src;
     for (uint32_t k = 0; k < j->count; k++) decode_fast(&p, &j->fp, j->out + k);
+    uint64_t d = rt_ticks() - t;
     if (helper) {
-        uint64_t d = rt_ticks() - t;
         atomic_fetch_add_explicit(&g_dj_helper_ticks, d, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_dj_helper_all, d, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_vfmt[j->fmt].helper_ticks, d, memory_order_relaxed);
+    } else {
+        g_vfmt[j->fmt].gp_ticks += d;  /* the GP thread itself (gx_decode_sync) */
     }
     atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
     return 1;
@@ -525,7 +578,7 @@ static int dj_enabled(void) {
 }
 
 /* queue a draw's decode; 0 when it must be decoded here (no room, or the helper is off) */
-static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uint8_t* vertices, uint32_t bytes) {
+static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uint8_t* vertices, uint32_t bytes, uint32_t fmt) {
     if (!dj_enabled() || bytes > DJ_BYTES / 4) return 0;
     uint32_t n = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
     if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES) {
@@ -536,6 +589,7 @@ static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uin
     j->fp = *fp;
     j->out = out;
     j->count = count;
+    j->fmt = fmt;
     j->src = g_dj_used;
     memcpy(g_dj_bytes + g_dj_used, vertices, bytes);
     g_dj_used += (bytes + 7) & ~7u;
@@ -1175,10 +1229,11 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     static int check = -1;
     if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
     uint64_t td = rt_ticks(), dec0 = g_decode_all;  /* a full helper queue syncs inside: counted once below */
+    uint32_t fmt = vfmt_slot(vat, vertex_size);
     /* 2D in a wide mode: decoded here, the anchor needs the positions (wide_anchor) */
     int anchor = (g_gx.xf_reg[0x26] != 0 && (g_gx.xf_reg[GX_XR_WIDE_FLAGS] & GX_WIDE_HUD_43) && f->wide_k > 1.0f) || wkind;
     if (!check) {
-        if (anchor || !dj_queue(&fplan, &f->verts[f->nverts], count, vertices, count * vertex_size))
+        if (anchor || !dj_queue(&fplan, &f->verts[f->nverts], count, vertices, count * vertex_size, fmt))
             for (uint32_t i = 0; i < count; i++) decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
     } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit */
         static unsigned long long checked, bad;
@@ -1201,7 +1256,15 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     }
     if (wkind) wide_place(f, f->nverts, count, wkind);
     else if (anchor) wide_anchor(f, f->nverts, count);
-    { uint64_t d = rt_ticks() - td; g_decode_ticks += d; g_decode_all = dec0 + d; }
+    {
+        uint64_t d = rt_ticks() - td, synced = g_decode_all - dec0;  /* a sync inside ran other jobs: timed per job */
+        g_decode_ticks += d;
+        g_decode_all = dec0 + d;
+        VtxFmt* vf = &g_vfmt[fmt];
+        vf->gp_ticks += d > synced ? d - synced : 0;
+        vf->verts += count;
+        vf->draws++;
+    }
     f->idx = grow(f->idx, &f->cap_idx, f->nidx + out_n, sizeof(uint32_t));
     uint32_t* o = f->idx + f->nidx;
     const uint32_t v0 = f->nverts;
@@ -1231,7 +1294,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     }
     /* features in use, for the [perf] line: indirect stages (genmode bits 16-18), fog (BP 0xF1 bits
      * 21-23, the fog type; drawn by gx.frag), Z textures (BP 0xF4 bits 2-3) */
-    if ((g_gx.bp[0x00] >> 16) & 7) g_feat_ind++;
+    if ((g_gx.bp[0x00] >> 16) & 7) { g_feat_ind++; g_ind_all++; }
     if ((g_gx.bp[0xF1] >> 21) & 7) {
         g_feat_fog++;
         /* each new fog setup, logged (the first 60): type, A, B, shift, C, colour, and the range
@@ -1254,7 +1317,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
                    g_gx.bp[0xED] & 0xFFFFFF);
         }
     }
-    if ((g_gx.bp[0xF4] >> 2) & 3) g_feat_ztex++;
+    if ((g_gx.bp[0xF4] >> 2) & 3) { g_feat_ztex++; g_ztex_all++; }
     /* textures used by the enabled TEV stages, looked up first: a lookup may queue a texture blit,
      * which must come before the draw */
     GxCmd tc;
@@ -1287,6 +1350,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     f->nverts += count;
     f->nidx += k;
     g_verts_total += count;
+    g_draws_all++;
 }
 
 /* BP 0x52: copy the EFB (or a part) to an XFB or a texture, optionally clearing it */
@@ -1992,7 +2056,8 @@ static void efb_copy(uint32_t v) {
     int to_xfb = (v >> 14) & 1, clear = (v >> 11) & 1, half = (v >> 9) & 1;
     if (!to_xfb) {  /* render-to-texture copies, for the [perf] line: from depth, and target formats */
         g_feat_copies++;
-        if ((g_gx.bp[0x43] & 7) == 3) g_feat_copy_z++;
+        g_copies_all++;
+        if ((g_gx.bp[0x43] & 7) == 3) { g_feat_copy_z++; g_copy_z_all++; }
         g_feat_copy_fmts |= 1u << (((v >> 4) & 7) | ((v >> 3) & 1) << 3);
     }
     if (g_state_dirty) push_state();
@@ -2208,6 +2273,34 @@ void gx_bp_written(uint32_t reg, uint32_t value) {
 }
 
 unsigned long long gx_frames_presented(void) { return g_frames; }
+
+/* the slow-second lines' GP side (platform_switch.c, once a second; written by the GP thread) */
+uint64_t gx_gp_busy_total(void);
+void gx_perf_totals(PerfTotals* t) {
+#define LD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+    t->gp_frames = LD(g_frames);
+    t->gp_busy = gx_gp_busy_total();
+    t->gp_draw = LD(g_draw_total);
+    t->gp_take_wait = LD(g_take_wait_all);
+    t->gp_wait = LD(g_wait_total);
+    t->gp_dec = LD(g_decode_all);
+    t->gp_dec_wait = LD(g_decwait_all);
+    t->gp_state = LD(g_state_all);
+    t->gp_tex = LD(g_tex_total);
+    t->gp_helper = atomic_load_explicit(&g_dj_helper_all, memory_order_relaxed);
+    t->draws = LD(g_draws_all);
+    t->verts = LD(g_verts_total);
+    t->efb_copies = LD(g_copies_all);
+    t->efb_copy_z = LD(g_copy_z_all);
+    t->ind_draws = LD(g_ind_all);
+    t->ztex_draws = LD(g_ztex_all);
+#undef LD
+    unsigned long long n, b;
+    gx_texture_decode_stats(&n, &b);
+    t->tex_decodes = n;
+    t->tex_decode_bytes = b;
+    t->disc_bytes = di_bytes_read();
+}
 
 /* GP thread (gx_fifo.c, our command GX_HOST_PICTURE): a picture the CPU made (movie_xfb.c, the opening
  * movies written straight to the XFB) shown as a frame: an XFB copy whose source is that picture instead

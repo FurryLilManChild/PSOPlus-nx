@@ -19,6 +19,13 @@ static int16_t* g_fill;  /* the block being filled */
 static int g_fill_idx = -1, g_fill_n;
 static int16_t g_last_l, g_last_r;
 static uint32_t g_phase;  /* 32 kHz -> 48 kHz position, 16.16 */
+/* the port menu's pause (platform_audio_pause): the output fades to silence over 5 ms and stops (audout plays
+ * nothing once its buffers run out: no repeated buffer, no buzz); mixed frames that still arrive are dropped;
+ * on resume the sound fades in over 5 ms. g_alock: the mixer thread pushes, the render thread pauses. */
+#define FADE 240  /* output samples: 5 ms at 48 kHz */
+static Mutex g_alock;
+static int g_paused, g_fade_in;
+static int16_t g_out_l, g_out_r;  /* the last sample put out */
 
 static int start(void) {
     if (R_FAILED(audoutInitialize())) return -1;
@@ -58,6 +65,13 @@ static void put(int16_t l, int16_t r) {
         g_fill = (int16_t*)g_bufs[g_fill_idx].buffer;
         g_fill_n = 0;
     }
+    if (g_fade_in > 0) {  /* after a pause */
+        l = (int16_t)((int32_t)l * (FADE - g_fade_in) / FADE);
+        r = (int16_t)((int32_t)r * (FADE - g_fade_in) / FADE);
+        g_fade_in--;
+    }
+    g_out_l = l;
+    g_out_r = r;
     g_fill[2 * g_fill_n] = l;
     g_fill[2 * g_fill_n + 1] = r;
     if (++g_fill_n == BLOCK) {
@@ -67,9 +81,36 @@ static void put(int16_t l, int16_t r) {
     }
 }
 
+void platform_audio_pause(int on) {
+    mutexLock(&g_alock);
+    if (on && !g_paused) {
+        g_paused = 1;
+        if (g_state > 0) {
+            /* from the last sample to silence, then the block filled with silence and queued so nothing waits */
+            int16_t l0 = g_out_l, r0 = g_out_r;
+            reclaim();
+            for (int i = 1; i <= FADE; i++) put((int16_t)((int32_t)l0 * (FADE - i) / FADE), (int16_t)((int32_t)r0 * (FADE - i) / FADE));
+            while (g_fill_idx >= 0) put(0, 0);
+        }
+        g_last_l = g_last_r = 0;  /* the resampler starts again from silence */
+    } else if (!on && g_paused) {
+        g_paused = 0;
+        g_fade_in = FADE;
+    }
+    mutexUnlock(&g_alock);
+}
+
 void platform_audio_push(const int16_t* lr, unsigned frames) {
+    mutexLock(&g_alock);
+    if (g_paused) {  /* frames mixed before the game stopped: dropped */
+        mutexUnlock(&g_alock);
+        return;
+    }
     if (g_state == 0) g_state = start();
-    if (g_state < 0) return;
+    if (g_state < 0) {
+        mutexUnlock(&g_alock);
+        return;
+    }
     reclaim();
     /* each input frame advances 2/3 of an output frame: emit outputs at positions between the last
      * sample and this one (linear interpolation) */
@@ -84,4 +125,5 @@ void platform_audio_push(const int16_t* lr, unsigned frames) {
         g_last_l = l;
         g_last_r = r;
     }
+    mutexUnlock(&g_alock);
 }
