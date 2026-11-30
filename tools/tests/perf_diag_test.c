@@ -179,7 +179,7 @@ static void test_names(void) {
     CHECK(!pso_area_is_boss(0x18) && !pso_area_is_boss(0x0F), "not bosses");
     CHECK(!strcmp(pso_area_name(0x24), "") && !strcmp(pso_area_episode(0x99), ""), "unknown");
     /* position index16 f32 xyz, colour direct rgba8, tex0 index16 s16 st (VCD lo: pos 3 << 9, c0 1 << 13; hi: t0 3) */
-    VtxFmtTotals f = {(3u << 9) | (1u << 13), 3u, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (3u << 22), 0, 0, 7, 0, 0, 0};
+    VtxFmtTotals f = {(3u << 9) | (1u << 13), 3u, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (3u << 22), 0, 0, 7, 0, 0, 0, 0, 0};
     char s[256];
     vtxfmt_describe(&f, s, sizeof s);
     CHECK(strstr(s, "7B:") && strstr(s, "pos i16 f32x3") && strstr(s, "c0 d 8888") && strstr(s, "t0 i16 s16x2") &&
@@ -187,6 +187,13 @@ static void test_names(void) {
     char tiny[8];
     vtxfmt_describe(&f, tiny, sizeof tiny);
     CHECK(strlen(tiny) < sizeof tiny, "truncated safely");
+    /* the timing text: 40500 ticks = 1 ms of decode over 1000 vertices = 1000 ns/vertex; 4050 ticks = 0.1 ms of
+     * setup over 10 draws = 10 us/draw */
+    vtxfmt_timing(40500, 4050, 1000, 10, 0, s, sizeof s);
+    CHECK(strstr(s, "1.1 ms (decode 1.0, setup 0.1)") && strstr(s, "1000 vertices in 10 draws") &&
+              strstr(s, "decode 1000 ns/vertex") && strstr(s, "setup 10.00 us/draw") && strstr(s, "common layout"), "timing: %s", s);
+    vtxfmt_timing(0, 0, 0, 0, 1, s, sizeof s);
+    CHECK(strstr(s, "decode 0 ns/vertex") && strstr(s, "full layout"), "timing, nothing counted: %s", s);
 }
 
 int main(void) {

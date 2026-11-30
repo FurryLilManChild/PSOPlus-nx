@@ -60,12 +60,17 @@ static uint32_t g_feat_copy_fmts;                                   /* their tar
 volatile int g_render_counts_fps;
 static uint32_t g_nanch;  /* 2D draws of this frame remembered for wide_anchor */
 static int g_frame_edges;  /* PSO 16:9 build B: this frame's HUD windows go to the screen edges (settings hud_edges) */
+/* a vertex of this frame named by its layout and index together (the wide screen code keeps such names across
+ * draws): bit 31 the layout, the rest the index in that layout's array. A range of names never spans both. */
+#define VREF(l, i) ((uint32_t)(l) << 31 | (uint32_t)(i))
+static inline GxVertex* vref(const GxFrame* f, uint32_t r) { return gx_vtx(f, (int)(r >> 31), r & 0x7FFFFFFFu); }
 static GxFrame* frame(void) {
     if (!g_frame) {
         uint64_t t = rt_ticks();
         g_frame = render_take_free_frame();
         { uint64_t d = rt_ticks() - t; g_wait_ticks += d; g_wait_total += d; g_take_wait_all += d; }
-        g_frame->ncmds = g_frame->nverts = g_frame->nunis = g_frame->nretired = g_frame->nxchunks = g_frame->nxtabs = 0;
+        g_frame->ncmds = g_frame->nunis = g_frame->nretired = g_frame->nxchunks = g_frame->nxtabs = 0;
+        g_frame->nvtx[GX_VL_COMMON] = g_frame->nvtx[GX_VL_FULL] = 0;
         g_frame->nidx = 0;
         /* the wide screen modes (gx_render.h GX_XR_WIDE_K): one factor for the whole frame */
         float k = settings_wide_k();
@@ -162,293 +167,31 @@ static void push_state(void) {
     c->b = f->nxtabs - 1;
 }
 
-/* ---- vertex decoding ---- */
-static inline uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
-static inline uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-
-static float comp(const uint8_t** pp, int fmt, float scale) {
-    const uint8_t* p = *pp;
-    float v;
-    switch (fmt) {
-    case 0: v = p[0]; *pp += 1; break;
-    case 1: v = (int8_t)p[0]; *pp += 1; break;
-    case 2: v = rd16(p); *pp += 2; break;
-    case 3: v = (int16_t)rd16(p); *pp += 2; break;
-    default: { uint32_t u = rd32(p); memcpy(&v, &u, 4); *pp += 4; return v; }
-    }
-    return v * scale;
-}
-
-static void color(const uint8_t* p, int fmt, float* o) {
-    uint32_t r, g, b, a = 255;
-    switch (fmt) {
-    case 0: { uint16_t v = rd16(p); r = (v >> 11) * 255 / 31; g = ((v >> 5) & 63) * 255 / 63; b = (v & 31) * 255 / 31; break; }
-    case 1: case 2: r = p[0]; g = p[1]; b = p[2]; break;
-    case 3: { uint16_t v = rd16(p); r = (v >> 12) * 17; g = ((v >> 8) & 15) * 17; b = ((v >> 4) & 15) * 17; a = (v & 15) * 17; break; }
-    case 4: { uint32_t v = (uint32_t)p[0] << 16 | p[1] << 8 | p[2];
-              r = ((v >> 18) & 63) * 255 / 63; g = ((v >> 12) & 63) * 255 / 63; b = ((v >> 6) & 63) * 255 / 63; a = (v & 63) * 255 / 63; break; }
-    default: r = p[0]; g = p[1]; b = p[2]; a = p[3]; break;
-    }
-    o[0] = r / 255.0f; o[1] = g / 255.0f; o[2] = b / 255.0f; o[3] = a / 255.0f;
-}
-
-static const int k_csize[8] = {1, 1, 2, 2, 4, 0, 0, 0};
-static const int k_colsize[8] = {2, 3, 4, 2, 3, 4, 0, 0};
-
-/* Vertex decoding: everything derived from the CP registers (VCD, VAT, array bases, matrix indices)
- * is worked out once per draw, as it cannot change inside one; every output field is written
- * explicitly. Attribute data is direct (in the stream) or indexed into an array. */
-typedef struct DAttr { int type, fmt, n; float scale; uint32_t base, stride; } DAttr;
-typedef struct DecodePlan {
-    float pnmtx, tmtx[8];       /* defaults from MATINDEX A/B */
-    int pnmtx_direct, tmtx_direct[8];
-    DAttr pos, nrm, col[2], tex[8];
-    int nrm_direct_size, nrm_idx_extra;  /* NBT: the binormal/tangent bytes to skip */
-} DecodePlan;
-
-static void dattr(DAttr* d, int type, int arr) {
-    d->type = type;
-    d->base = g_gx.cp[0xA0 + arr] & 0x03FFFFFF;
-    d->stride = g_gx.cp[0xB0 + arr] & 0xFF;
-}
-
-static void plan_init(DecodePlan* pl, int vat) {
-    uint32_t lo = g_gx.cp[0x50], hi = g_gx.cp[0x60];
-    uint32_t a = g_gx.cp[0x70 + vat], b = g_gx.cp[0x80 + vat], cc = g_gx.cp[0x90 + vat];
-    uint32_t mia = g_gx.cp[0x30], mib = g_gx.cp[0x40];
-    pl->pnmtx = (float)(mia & 63);
-    pl->pnmtx_direct = lo & 1;
-    for (int i = 0; i < 8; i++) {
-        pl->tmtx[i] = (float)(i < 4 ? (mia >> (6 + 6 * i)) & 63 : (mib >> (6 * (i - 4))) & 63);
-        pl->tmtx_direct[i] = (lo >> (1 + i)) & 1;
-    }
-    dattr(&pl->pos, (lo >> 9) & 3, 0);
-    pl->pos.fmt = (a >> 1) & 7;
-    pl->pos.n = (a & 1) ? 3 : 2;
-    pl->pos.scale = 1.0f / (float)(1u << ((a >> 4) & 31));
-    dattr(&pl->nrm, (lo >> 11) & 3, 1);
-    pl->nrm.fmt = (a >> 10) & 7;
-    pl->nrm.n = 3;
-    pl->nrm.scale = pl->nrm.fmt == 1 ? 1.0f / 64 : pl->nrm.fmt == 3 ? 1.0f / 16384 : 1.0f;
-    int nbt = (a >> 9) & 1, three_idx = nbt && ((a >> 31) & 1);
-    pl->nrm_direct_size = (nbt ? 9 : 3) * k_csize[pl->nrm.fmt];
-    pl->nrm_idx_extra = three_idx ? 2 * (pl->nrm.type == 2 ? 1 : 2) : 0;
-    for (int c = 0; c < 2; c++) {
-        dattr(&pl->col[c], (lo >> (13 + 2 * c)) & 3, 2 + c);
-        pl->col[c].fmt = c == 0 ? (a >> 14) & 7 : (a >> 18) & 7;
-    }
-    static const struct { int word, cnt, fmt, shft; } tex[8] = {
-        {0, 21, 22, 25}, {1, 0, 1, 4}, {1, 9, 10, 13}, {1, 18, 19, 22}, {1, 27, 28, -1}, {2, 5, 6, 9}, {2, 14, 15, 18}, {2, 23, 24, 27}};
-    for (int i = 0; i < 8; i++) {
-        dattr(&pl->tex[i], (hi >> (2 * i)) & 3, 4 + i);
-        uint32_t w = tex[i].word == 0 ? a : tex[i].word == 1 ? b : cc;
-        pl->tex[i].fmt = (w >> tex[i].fmt) & 7;
-        pl->tex[i].n = ((w >> tex[i].cnt) & 1) ? 2 : 1;
-        int shft = tex[i].shft >= 0 ? (int)((w >> tex[i].shft) & 31) : (int)(cc & 31);  /* TEX4SHFT is in VAT C */
-        pl->tex[i].scale = 1.0f / (float)(1u << shft);
-    }
-}
-
-static inline const uint8_t* pattr(const uint8_t** pp, const DAttr* d) {
-    if (d->type == 1) return *pp;
-    uint32_t idx = d->type == 2 ? (*pp)[0] : rd16(*pp);
-    *pp += d->type == 2 ? 1 : 2;
-    return mem_phys(d->base + idx * d->stride);
-}
-
-static void decode_planned(const uint8_t** pp, const DecodePlan* pl, GxVertex* v) {
-    const uint8_t* p = *pp;
-    v->pos[3] = pl->pnmtx_direct ? (float)*p++ : pl->pnmtx;
-    for (int i = 0; i < 8; i++) v->tmtx[i] = pl->tmtx_direct[i] ? (float)*p++ : pl->tmtx[i];
-    v->pos[0] = v->pos[1] = v->pos[2] = 0.0f;
-    if (pl->pos.type) {
-        const uint8_t* q = pattr(&p, &pl->pos);
-        for (int k = 0; k < pl->pos.n; k++) v->pos[k] = comp(&q, pl->pos.fmt, pl->pos.scale);
-        if (pl->pos.type == 1) p += pl->pos.n * k_csize[pl->pos.fmt];
-    }
-    v->nrm[0] = v->nrm[1] = v->nrm[2] = v->nrm[3] = 0.0f;
-    if (pl->nrm.type) {
-        const uint8_t* q = pattr(&p, &pl->nrm);
-        for (int k = 0; k < 3; k++) v->nrm[k] = comp(&q, pl->nrm.fmt, pl->nrm.scale);
-        if (pl->nrm.type == 1) p += pl->nrm_direct_size;
-        else p += pl->nrm_idx_extra;
-    }
-    for (int c = 0; c < 2; c++) {
-        if (!pl->col[c].type) { v->col[c][0] = v->col[c][1] = v->col[c][2] = v->col[c][3] = 1.0f; continue; }
-        const uint8_t* q = pattr(&p, &pl->col[c]);
-        color(q, pl->col[c].fmt, v->col[c]);
-        if (pl->col[c].type == 1) p += k_colsize[pl->col[c].fmt];
-    }
-    for (int i = 0; i < 8; i++) {
-        v->tex[i][0] = v->tex[i][1] = 0.0f;
-        const DAttr* d = &pl->tex[i];
-        if (!d->type) continue;
-        const uint8_t* q = pattr(&p, d);
-        for (int k = 0; k < d->n; k++) v->tex[i][k] = comp(&q, d->fmt, d->scale);
-        if (d->type == 1) p += d->n * k_csize[d->fmt];
-    }
-    *pp = p;
-}
-
-/* ---- fast vertex decoding ----
- * The same results as decode_planned (bit for bit; SR_DECODECHECK=1 runs both and compares), with
- * the per-component format switches resolved once per draw: each attribute gets a reader for its
- * format and component count, colours convert through tables, and only the texture coordinates a
- * draw has are decoded. */
-typedef void (*CompRd)(const uint8_t* q, float scale, float* o);
-#define RD_FN(name, n, expr)                                                     \
-    static void name(const uint8_t* q, float scale, float* o) {                 \
-        (void)scale;                                                             \
-        for (int k = 0; k < n; k++) o[k] = expr;                                 \
-    }
-RD_FN(rd_u8_1, 1, (float)q[k] * scale)
-RD_FN(rd_u8_2, 2, (float)q[k] * scale)
-RD_FN(rd_u8_3, 3, (float)q[k] * scale)
-RD_FN(rd_s8_1, 1, (float)(int8_t)q[k] * scale)
-RD_FN(rd_s8_2, 2, (float)(int8_t)q[k] * scale)
-RD_FN(rd_s8_3, 3, (float)(int8_t)q[k] * scale)
-RD_FN(rd_u16_1, 1, (float)rd16(q + 2 * k) * scale)
-RD_FN(rd_u16_2, 2, (float)rd16(q + 2 * k) * scale)
-RD_FN(rd_u16_3, 3, (float)rd16(q + 2 * k) * scale)
-RD_FN(rd_s16_1, 1, (float)(int16_t)rd16(q + 2 * k) * scale)
-RD_FN(rd_s16_2, 2, (float)(int16_t)rd16(q + 2 * k) * scale)
-RD_FN(rd_s16_3, 3, (float)(int16_t)rd16(q + 2 * k) * scale)
-static inline float rdf(const uint8_t* q) { uint32_t u = rd32(q); float f; memcpy(&f, &u, 4); return f; }
-RD_FN(rd_f_1, 1, rdf(q + 4 * k))
-RD_FN(rd_f_2, 2, rdf(q + 4 * k))
-RD_FN(rd_f_3, 3, rdf(q + 4 * k))
-static const CompRd k_rd[5][4] = {{NULL, rd_u8_1, rd_u8_2, rd_u8_3},     {NULL, rd_s8_1, rd_s8_2, rd_s8_3},
-                                  {NULL, rd_u16_1, rd_u16_2, rd_u16_3},  {NULL, rd_s16_1, rd_s16_2, rd_s16_3},
-                                  {NULL, rd_f_1, rd_f_2, rd_f_3}};  /* formats 4-7 read as float, as comp() does */
-static CompRd rd_for(int fmt, int n) { return k_rd[fmt > 4 ? 4 : fmt][n]; }
-
-/* colour channel tables: exactly color()'s integer expansion followed by / 255.0f */
-static float g_lut4[16], g_lut5[32], g_lut6[64], g_lut8[256];
-static void col_luts(void) {
-    for (int i = 0; i < 16; i++) g_lut4[i] = (float)(uint32_t)(i * 17) / 255.0f;
-    for (int i = 0; i < 32; i++) g_lut5[i] = (float)(uint32_t)(i * 255 / 31) / 255.0f;
-    for (int i = 0; i < 64; i++) g_lut6[i] = (float)(uint32_t)(i * 255 / 63) / 255.0f;
-    for (int i = 0; i < 256; i++) g_lut8[i] = (float)(uint32_t)i / 255.0f;
-}
-typedef void (*ColRd)(const uint8_t* p, float* o);
-static void col_565(const uint8_t* p, float* o) {
-    uint16_t v = rd16(p);
-    o[0] = g_lut5[v >> 11]; o[1] = g_lut6[(v >> 5) & 63]; o[2] = g_lut5[v & 31]; o[3] = 1.0f;
-}
-static void col_888(const uint8_t* p, float* o) { o[0] = g_lut8[p[0]]; o[1] = g_lut8[p[1]]; o[2] = g_lut8[p[2]]; o[3] = 1.0f; }
-static void col_4444(const uint8_t* p, float* o) {
-    uint16_t v = rd16(p);
-    o[0] = g_lut4[v >> 12]; o[1] = g_lut4[(v >> 8) & 15]; o[2] = g_lut4[(v >> 4) & 15]; o[3] = g_lut4[v & 15];
-}
-static void col_6666(const uint8_t* p, float* o) {
-    uint32_t v = (uint32_t)p[0] << 16 | p[1] << 8 | p[2];
-    o[0] = g_lut6[(v >> 18) & 63]; o[1] = g_lut6[(v >> 12) & 63]; o[2] = g_lut6[(v >> 6) & 63]; o[3] = g_lut6[v & 63];
-}
-static void col_8888(const uint8_t* p, float* o) { o[0] = g_lut8[p[0]]; o[1] = g_lut8[p[1]]; o[2] = g_lut8[p[2]]; o[3] = g_lut8[p[3]]; }
-static const ColRd k_col[8] = {col_565, col_888, col_888, col_4444, col_6666, col_8888, col_8888, col_8888};
-
-typedef struct FastAttr { int type, adv; float scale; uint32_t base, stride; CompRd rd; } FastAttr;
-typedef struct FastPlan {
-    float pnmtx, tmtx[8];
-    int pnmtx_direct, any_tmtx_direct, tmtx_direct[8];
-    FastAttr pos, nrm, tex[8];
-    int ntex, texi[8];  /* the texture coordinates present, in order */
-    int col_type[2], col_adv[2];
-    uint32_t col_base[2], col_stride[2];
-    ColRd col[2];
-    int nrm_skip;       /* bytes after the normal: NBT direct data or extra indices */
-} FastPlan;
-
-static void fast_attr(FastAttr* f, const DAttr* d, int n) {
-    f->type = d->type; f->scale = d->scale; f->base = d->base; f->stride = d->stride;
-    f->rd = rd_for(d->fmt, n);
-    f->adv = d->type == 1 ? n * k_csize[d->fmt] : d->type == 2 ? 1 : 2;  /* direct data, or the index */
-}
-
-static void fast_plan_init(FastPlan* fp, const DecodePlan* pl) {
-    static int luts;
-    if (!luts) { col_luts(); luts = 1; }
-    fp->pnmtx = pl->pnmtx;
-    fp->pnmtx_direct = pl->pnmtx_direct;
-    fp->any_tmtx_direct = 0;
-    for (int i = 0; i < 8; i++) {
-        fp->tmtx[i] = pl->tmtx[i];
-        fp->tmtx_direct[i] = pl->tmtx_direct[i];
-        fp->any_tmtx_direct |= pl->tmtx_direct[i];
-    }
-    fast_attr(&fp->pos, &pl->pos, pl->pos.n);
-    fast_attr(&fp->nrm, &pl->nrm, 3);
-    if (pl->nrm.type == 1) fp->nrm.adv = pl->nrm_direct_size;
-    fp->nrm_skip = pl->nrm.type >= 2 ? pl->nrm_idx_extra : 0;
-    for (int c = 0; c < 2; c++) {
-        fp->col_type[c] = pl->col[c].type;
-        fp->col_base[c] = pl->col[c].base;
-        fp->col_stride[c] = pl->col[c].stride;
-        fp->col[c] = k_col[pl->col[c].fmt & 7];
-        fp->col_adv[c] = pl->col[c].type == 1 ? k_colsize[pl->col[c].fmt] : pl->col[c].type == 2 ? 1 : 2;
-    }
-    fp->ntex = 0;
-    for (int i = 0; i < 8; i++) {
-        fast_attr(&fp->tex[i], &pl->tex[i], pl->tex[i].n);
-        if (pl->tex[i].type) fp->texi[fp->ntex++] = i;
-    }
-}
-
-/* the attribute's data: in the stream (direct) or in its array (indexed); p moves past it */
-static inline const uint8_t* fattr(const uint8_t** pp, int type, int adv, uint32_t base, uint32_t stride) {
-    const uint8_t* p = *pp;
-    *pp = p + adv;
-    if (type == 1) return p;
-    uint32_t idx = type == 2 ? p[0] : rd16(p);
-    return mem_phys(base + idx * stride);
-}
-
-static void decode_fast(const uint8_t** pp, const FastPlan* fp, GxVertex* v) {
-    const uint8_t* p = *pp;
-    v->pos[3] = fp->pnmtx_direct ? (float)*p++ : fp->pnmtx;
-    if (fp->any_tmtx_direct) {
-        for (int i = 0; i < 8; i++) v->tmtx[i] = fp->tmtx_direct[i] ? (float)*p++ : fp->tmtx[i];
-    } else {
-        memcpy(v->tmtx, fp->tmtx, sizeof v->tmtx);
-    }
-    v->pos[0] = v->pos[1] = v->pos[2] = 0.0f;
-    if (fp->pos.type) fp->pos.rd(fattr(&p, fp->pos.type, fp->pos.adv, fp->pos.base, fp->pos.stride), fp->pos.scale, v->pos);
-    v->nrm[0] = v->nrm[1] = v->nrm[2] = v->nrm[3] = 0.0f;
-    if (fp->nrm.type) {
-        fp->nrm.rd(fattr(&p, fp->nrm.type, fp->nrm.adv, fp->nrm.base, fp->nrm.stride), fp->nrm.scale, v->nrm);
-        p += fp->nrm_skip;
-    }
-    for (int c = 0; c < 2; c++) {
-        if (!fp->col_type[c]) { v->col[c][0] = v->col[c][1] = v->col[c][2] = v->col[c][3] = 1.0f; continue; }
-        fp->col[c](fattr(&p, fp->col_type[c], fp->col_adv[c], fp->col_base[c], fp->col_stride[c]), v->col[c]);
-    }
-    memset(v->tex, 0, sizeof v->tex);
-    for (int j = 0; j < fp->ntex; j++) {
-        const FastAttr* d = &fp->tex[fp->texi[j]];
-        d->rd(fattr(&p, d->type, d->adv, d->base, d->stride), d->scale, v->tex[fp->texi[j]]);
-    }
-    *pp = p;
-}
+/* ---- vertex decoding: gx_vdec.h (plans, the reference and the fast decoder, the recent plans table) ---- */
+#include "gx_vdec.h"
+_Static_assert(sizeof(GxVertex) == GX_VSTRIDE_FULL, "GxVertex is the full layout");
+_Static_assert(offsetof(GxVertex, tex[2]) == GX_VSTRIDE_COMMON, "the common layout ends after tex[1]");
 
 /* ---- the vertex decode helper ----
  * With the GP thread on (gx_async), a draw's vertices are decoded by a helper thread (on the render
  * thread's core, below it in priority: that core idles while the render thread waits for the GPU)
  * instead of on the GP thread, whose core was the limit in busy races. The draw's stream bytes are
- * copied (the FIFO ring is reused), its FastPlan is kept, and its place in the frame's vertex array
- * is reserved. Indexed attributes are read from guest RAM when decoded, so every job is finished
+ * copied (the FIFO ring is reused) and its place in the frame's vertex array is reserved. A job refers to
+ * its plan's copy in g_dj_plans, made once per plan between two syncs (not per draw), which stays unchanged
+ * until gx_decode_sync. Indexed attributes are read from guest RAM when decoded, so every job is finished
  * (the GP thread takes the ones not started) before anything that lets the game reuse that memory or
  * hands the frame on: draw done and tokens (gx_fifo.c), the frame's submission, and growing the
  * vertex array. SR_DECODE_HELPER=0 decodes on the GP thread as before. */
-typedef struct DecJob { FastPlan fp; GxVertex* out; uint32_t count, src, fmt; } DecJob;
+typedef struct DecJob { const FastPlan* fp; uint8_t* out; uint32_t count, src, fmt; } DecJob;
 
 /* vertex formats by decode time (perf_diag.h VtxFmtTotals), for the slow-second reports: one slot per attribute
  * layout (VCD and the draw's VAT), filled by the GP thread; decode time is charged to it from the GP thread
- * (inline decodes, queueing, jobs it runs itself) and from the helper (its jobs). The last slot takes every
- * layout past the table. */
+ * (inline decodes, jobs it runs itself) and from the helper (its jobs), the per-draw setup (plan lookup, queueing)
+ * from the GP thread. The last slot takes every layout past the table. */
 typedef struct {
     uint32_t key[5], size;
     _Atomic int used;
-    uint64_t verts, draws, gp_ticks;   /* GP thread */
+    uint64_t verts, draws, gp_ticks, setup_ticks;   /* GP thread */
     _Atomic uint64_t helper_ticks;     /* the decode helper */
 } VtxFmt;
 static VtxFmt g_vfmt[VFMT_SLOTS];
@@ -481,17 +224,22 @@ unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max) {
         VtxFmtTotals* o = &out[n++];
         o->vcd_lo = f->key[0]; o->vcd_hi = f->key[1]; o->vat_a = f->key[2]; o->vat_b = f->key[3]; o->vat_c = f->key[4];
         o->size = f->size;
+        o->layout = (uint32_t)gx_vlayout_for(f->key[1]);
         o->verts = __atomic_load_n(&f->verts, __ATOMIC_RELAXED);
         o->draws = __atomic_load_n(&f->draws, __ATOMIC_RELAXED);
         o->ticks = __atomic_load_n(&f->gp_ticks, __ATOMIC_RELAXED) + atomic_load_explicit(&f->helper_ticks, memory_order_relaxed);
+        o->setup_ticks = __atomic_load_n(&f->setup_ticks, __ATOMIC_RELAXED);
     }
     return n;
 }
 #define DJ_MAX 4096
 #define DJ_BYTES (2u << 20)
+#define DJ_PLANS 1024                              /* plan copies between two syncs */
 static DecJob* g_dj;
 static uint8_t* g_dj_bytes;
 static uint32_t g_dj_used;                         /* stream bytes queued (GP thread) */
+static FastPlan* g_dj_plans;                       /* the queued jobs' plans (GP thread writes, before publishing) */
+static uint32_t g_dj_nplans, g_dj_epoch = 1;       /* copies made, and which sync they belong to (PlanEntry.pool_epoch) */
 static _Atomic uint32_t g_dj_pub, g_dj_next, g_dj_done;  /* jobs published, claimed, finished */
 static _Atomic int g_dj_sleeping;
 static mtx_t g_dj_lock;
@@ -499,6 +247,12 @@ static cnd_t g_dj_cv;
 static int g_dj_on = -1;
 static _Atomic uint64_t g_dj_helper_ticks;         /* decode time on the helper ([perf]) */
 static _Atomic uint64_t g_dj_helper_all;           /* the same, never reset ([pace] GP lines) */
+/* the GP side's parts of vertex work (ticks, never reset; GP thread): per-draw setup (plan lookup or creation,
+ * format slot, queueing with its stream copy), decoding on the GP thread (inline, and jobs it ran itself in
+ * gx_decode_sync), waiting for the helper's job in progress (g_decwait_all), HUD placement (wide_place,
+ * wide_anchor); and the time inside gx_decode_sync (so a sync inside a draw is not counted twice) */
+static uint64_t g_vsetup_all, g_vdec_gp_all, g_hud_all, g_sync_all;
+static PlanCache g_plans;                           /* GP thread (hits and misses read by any thread, relaxed) */
 
 static int dj_run_one(int helper) {
     uint32_t i = atomic_load_explicit(&g_dj_next, memory_order_relaxed);
@@ -507,8 +261,7 @@ static int dj_run_one(int helper) {
     } while (!atomic_compare_exchange_weak_explicit(&g_dj_next, &i, i + 1, memory_order_acq_rel, memory_order_relaxed));
     uint64_t t = rt_ticks();
     const DecJob* j = &g_dj[i];
-    const uint8_t* p = g_dj_bytes + j->src;
-    for (uint32_t k = 0; k < j->count; k++) decode_fast(&p, &j->fp, j->out + k);
+    decode_run(g_dj_bytes + j->src, j->fp, j->out, j->count);
     uint64_t d = rt_ticks() - t;
     if (helper) {
         atomic_fetch_add_explicit(&g_dj_helper_ticks, d, memory_order_relaxed);
@@ -553,11 +306,15 @@ void gx_decode_sync(void) {
     uint64_t te = rt_ticks();
     g_decode_ticks += te - t;
     g_decode_all += te - t;
+    g_vdec_gp_all += tw - t;
     g_decwait_all += te - tw;
+    g_sync_all += te - t;
     atomic_store(&g_dj_pub, 0);
     atomic_store(&g_dj_next, 0);
     atomic_store(&g_dj_done, 0);
     g_dj_used = 0;
+    g_dj_nplans = 0;  /* no job refers to a plan copy any more */
+    if (++g_dj_epoch == 0) g_dj_epoch = 1;  /* 0 means no copy (PlanEntry.pool_epoch) */
 }
 
 static int dj_enabled(void) {
@@ -567,7 +324,8 @@ static int dj_enabled(void) {
         if (g_dj_on) {
             g_dj = malloc(sizeof(DecJob) * DJ_MAX);
             g_dj_bytes = malloc(DJ_BYTES);
-            if (!g_dj || !g_dj_bytes) rt_fatal("out of memory (decode helper)");
+            g_dj_plans = malloc(sizeof(FastPlan) * DJ_PLANS);
+            if (!g_dj || !g_dj_bytes || !g_dj_plans) rt_fatal("out of memory (decode helper)");
             mtx_init(&g_dj_lock, mtx_plain);
             cnd_init(&g_dj_cv);
             rt_thread_start(dj_thread, NULL);
@@ -578,15 +336,22 @@ static int dj_enabled(void) {
 }
 
 /* queue a draw's decode; 0 when it must be decoded here (no room, or the helper is off) */
-static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uint8_t* vertices, uint32_t bytes, uint32_t fmt) {
+static int dj_queue(PlanEntry* pe, uint8_t* out, uint32_t count, const uint8_t* vertices, uint32_t bytes, uint32_t fmt) {
     if (!dj_enabled() || bytes > DJ_BYTES / 4) return 0;
     uint32_t n = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
-    if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES) {
+    int need_plan = pe->pool_epoch != g_dj_epoch;
+    if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES || (need_plan && g_dj_nplans >= DJ_PLANS)) {
         gx_decode_sync();
         n = 0;
+        need_plan = 1;
+    }
+    if (need_plan) {  /* this plan's copy for the jobs until the next sync (the table entry may be replaced) */
+        g_dj_plans[g_dj_nplans] = pe->fp;
+        pe->pool = g_dj_nplans++;
+        pe->pool_epoch = g_dj_epoch;
     }
     DecJob* j = &g_dj[n];
-    j->fp = *fp;
+    j->fp = &g_dj_plans[pe->pool];
     j->out = out;
     j->count = count;
     j->fmt = fmt;
@@ -639,7 +404,7 @@ typedef struct { uint32_t v0, n; float x0, x1, y0, y1; int code, full; } Anchore
 static Anchored g_anch[ANCHOR_MAX];
 static void anchor_set(GxFrame* f, Anchored* a, int code) {
     a->code = code;
-    for (uint32_t i = 0; i < a->n; i++) f->verts[a->v0 + i].nrm[3] = (float)code;
+    for (uint32_t i = 0; i < a->n; i++) vref(f, a->v0 + i)->nrm[3] = (float)code;
 }
 /* side by side: X ranges meet or overlap a little, Y ranges overlap by a good part (text on a band is not
  * part of it); draws that span the width alone (backgrounds) and narrow ones (the letters of a line
@@ -680,7 +445,7 @@ static int is_movie_draw(void) {
 }
 /* a draw's extent in clip space (X -1..1 = the game's viewport): orthographic, or perspective (PSO's 2D goes
  * through its perspective projection with a screen space matrix: divided by w; points behind the eye left out) */
-static void draw_extent(const GxVertex* v, uint32_t count, int persp, float* xlo, float* xhi, float* ylo_, float* yhi_) {
+static void draw_extent(const GxFrame* f, uint32_t v0, uint32_t count, int persp, float* xlo, float* xhi, float* ylo_, float* yhi_) {
     float P0, P1, P2, P3, xs;
     memcpy(&P0, &g_gx.xf_reg[0x20], 4);
     memcpy(&P1, &g_gx.xf_reg[0x21], 4);
@@ -689,14 +454,15 @@ static void draw_extent(const GxVertex* v, uint32_t count, int persp, float* xlo
     memcpy(&xs, &g_gx.xf_reg[0x1A], 4);
     float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t pm = ((uint32_t)v[i].pos[3] * 4) & 0xFFC;
+        const GxVertex* v = vref(f, v0 + i);
+        uint32_t pm = ((uint32_t)v->pos[3] * 4) & 0xFFC;
         float r[12];
         memcpy(r, &g_gx.xf_mem[pm], sizeof r);
-        float vx = r[0] * v[i].pos[0] + r[1] * v[i].pos[1] + r[2] * v[i].pos[2] + r[3];
-        float vy = r[4] * v[i].pos[0] + r[5] * v[i].pos[1] + r[6] * v[i].pos[2] + r[7];
+        float vx = r[0] * v->pos[0] + r[1] * v->pos[1] + r[2] * v->pos[2] + r[3];
+        float vy = r[4] * v->pos[0] + r[5] * v->pos[1] + r[6] * v->pos[2] + r[7];
         float x, y;
         if (persp) {
-            float vz = r[8] * v[i].pos[0] + r[9] * v[i].pos[1] + r[10] * v[i].pos[2] + r[11];
+            float vz = r[8] * v->pos[0] + r[9] * v->pos[1] + r[10] * v->pos[2] + r[11];
             if (!(-vz > 1e-6f)) continue;
             x = (P0 * vx + P1 * vz) / -vz;
             y = (P2 * vy + P3 * vz) / -vz;
@@ -715,18 +481,17 @@ static void draw_extent(const GxVertex* v, uint32_t count, int persp, float* xlo
 static int anchor_place(GxFrame* f, uint32_t v0, uint32_t count, float lo, float hi, float ylo, float yhi, int movie_ok);
 static void wide_anchor(GxFrame* f, uint32_t v0, uint32_t count) {
     float lo, hi, ylo, yhi;
-    draw_extent(&f->verts[v0], count, 0, &lo, &hi, &ylo, &yhi);
+    draw_extent(f, v0, count, 0, &lo, &hi, &ylo, &yhi);
     anchor_place(f, v0, count, lo, hi, ylo, yhi, 1);
 }
 /* the anchor code of a 2D draw from its extent (and the bands it joins); returns the code */
 static int anchor_place(GxFrame* f, uint32_t v0, uint32_t count, float lo, float hi, float ylo, float yhi, int movie_ok) {
-    GxVertex* v = &f->verts[v0];
     uint32_t fl = g_gx.xf_reg[GX_XR_WIDE_FLAGS];
     int code = GX_ANCHOR_MIDDLE;
     if (movie_ok && lo <= -0.99f && hi >= 0.99f && ylo <= -0.99f && yhi >= 0.99f && is_movie_draw()) {
         /* a movie frame (story scenes, Theater, intro): kept 4:3 with black bars instead of stretched */
         if (anchor_log()) rt_log("[anchor] draw %u: movie frame -> 4:3", g_nanch);
-        for (uint32_t i = 0; i < count; i++) v[i].nrm[3] = (float)GX_ANCHOR_MIDDLE;
+        for (uint32_t i = 0; i < count; i++) vref(f, v0 + i)->nrm[3] = (float)GX_ANCHOR_MIDDLE;
         return GX_ANCHOR_MIDDLE;
     }
     if (lo <= -0.99f && hi >= 0.99f) code = GX_ANCHOR_STRETCH;
@@ -742,19 +507,20 @@ static int anchor_place(GxFrame* f, uint32_t v0, uint32_t count, float lo, float
      * At the edges the letters left of the dead zone went left and the others right, tearing subtitles
      * and dialog lines apart; the whole run of letters is anchored by the middle of the line instead */
     if ((fl & GX_WIDE_HUD_EDGES) && code != GX_ANCHOR_STRETCH) {
-        static struct { GxFrame* f; unsigned long long frame; uint32_t v0, vend; float lo, hi, y0, y1; } run;
+        static struct { GxFrame* f; unsigned long long frame; uint64_t draw; uint32_t v0, vend; float lo, hi, y0, y1; } run;  /* draw: g_draws_all then (the run only joins the very next draw, of either layout) */
         float h = yhi - ylo, gap = lo - run.hi;
         int narrow = hi - lo < ANCHOR_LETTER_W && h > 0.0f;
-        if (narrow && run.f == f && run.frame == g_frames && run.vend == v0 && fabsf(ylo - run.y0) < 0.25f * h &&
+        if (narrow && run.f == f && run.frame == g_frames && run.draw + 1 == g_draws_all && run.vend == v0 && fabsf(ylo - run.y0) < 0.25f * h &&
             fabsf(yhi - run.y1) < 0.25f * h && gap > -0.02f && gap < ANCHOR_LETTER_GAP) {
             if (lo < run.lo) run.lo = lo;
             if (hi > run.hi) run.hi = hi;
             run.vend = v0 + count;
+            run.draw = g_draws_all;
             float mid = 0.5f * (run.lo + run.hi);
             code = mid < -ANCHOR_DEAD_ZONE ? GX_ANCHOR_LEFT : mid > ANCHOR_DEAD_ZONE ? GX_ANCHOR_RIGHT : GX_ANCHOR_MIDDLE;
-            for (uint32_t i = run.v0; i < v0; i++) f->verts[i].nrm[3] = (float)code;
+            for (uint32_t i = run.v0; i < v0; i++) vref(f, i)->nrm[3] = (float)code;  /* run.vend == v0: one layout */
         } else if (narrow) {
-            run.f = f; run.frame = g_frames; run.v0 = v0; run.vend = v0 + count;
+            run.f = f; run.frame = g_frames; run.draw = g_draws_all; run.v0 = v0; run.vend = v0 + count;
             run.lo = lo; run.hi = hi; run.y0 = ylo; run.y1 = yhi;
         } else
             run.f = NULL;
@@ -1035,9 +801,10 @@ static void wide_units_finish(GxFrame* f) {
                 int c = sg->tag && sg->tag <= g_nwu ? code[sg->tag - 1] : HUD_CENTRE;
                 if (c == HUD_CENTRE) continue;
                 float a = c == HUD_LEFT ? (float)GX_ANCHOR_LEFT : c == HUD_RIGHT ? (float)GX_ANCHOR_RIGHT : (float)GX_ANCHOR_STRETCH;
-                uint32_t v1 = sg->v1 < f->nverts ? sg->v1 : f->nverts;
+                uint32_t lim = VREF(sg->v0 >> 31, f->nvtx[sg->v0 >> 31]);  /* a segment is in one layout */
+                uint32_t v1 = sg->v1 < lim ? sg->v1 : lim;
                 for (uint32_t v = sg->v0; v < v1; v++)
-                    if (f->verts[v].nrm[3] == (float)GX_ANCHOR_MIDDLE) f->verts[v].nrm[3] = a;
+                    if (vref(f, v)->nrm[3] == (float)GX_ANCHOR_MIDDLE) vref(f, v)->nrm[3] = a;
             }
         if (pins)
             for (uint32_t i = 0; i < f->nunis; i++) {
@@ -1091,7 +858,7 @@ static int backdrop_place(GxFrame* f, uint32_t v0, uint32_t count, float lo, flo
     if (fabsf(xs - 320.0f) > 1.0f || fabsf(xo - (float)sox - 320.0f) > 1.0f) return 0;
     float plo = 320.0f + 320.0f * lo, phi = 320.0f + 320.0f * hi;  /* columns of the 4:3 frame */
     for (uint32_t i = 0; i < count; i++) {
-        GxVertex* v = &f->verts[v0 + i];
+        GxVertex* v = vref(f, v0 + i);
         uint32_t pm = ((uint32_t)v->pos[3] * 4) & 0xFFC;
         float r[12];
         memcpy(r, &g_gx.xf_mem[pm], sizeof r);
@@ -1110,21 +877,21 @@ static struct { GxFrame* f; unsigned long long frame; unsigned seq; uint32_t n; 
 static void follow_set(GxFrame* f, uint32_t v0, uint32_t n, float mid) {
     if (mid < -8.0f) mid = -8.0f;
     if (mid > 8.0f) mid = 8.0f;
-    for (uint32_t i = 0; i < n; i++) f->verts[v0 + i].nrm[3] = GX_ANCHOR_FOLLOW + mid;
+    for (uint32_t i = 0; i < n; i++) vref(f, v0 + i)->nrm[3] = GX_ANCHOR_FOLLOW + mid;
 }
 static void wide_place(GxFrame* f, uint32_t v0, uint32_t count, int kind) {
     float lo, hi, ylo, yhi;
     if (kind == 4) {
-        for (uint32_t i = 0; i < count; i++) f->verts[v0 + i].nrm[3] = (float)GX_ANCHOR_MIDDLE;
+        for (uint32_t i = 0; i < count; i++) vref(f, v0 + i)->nrm[3] = (float)GX_ANCHOR_MIDDLE;
         g_wide_draws[0]++;
         hud_log(HL_CENTRED);
         if (g_frame_edges && g_wctx.tag) {  /* build B: its window's x range (cut to the scissor) */
-            draw_extent(&f->verts[v0], count, 1, &lo, &hi, &ylo, &yhi);
+            draw_extent(f, v0, count, 1, &lo, &hi, &ylo, &yhi);
             wide_unit_note(f, v0, count, lo, hi);
         }
         return;
     }
-    draw_extent(&f->verts[v0], count, 1, &lo, &hi, &ylo, &yhi);
+    draw_extent(f, v0, count, 1, &lo, &hi, &ylo, &yhi);
     int seen = lo <= hi;
     if (!seen) { lo = hi = 0.0f; }  /* nothing in front of the eye: drawn nowhere */
     if (kind == 1) {
@@ -1219,55 +986,75 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     default: out_n = count; kind = GXP_POINTS; break;
     }
     if (!out_n) return;
-    if (f->nverts + count > f->cap_verts) gx_decode_sync();  /* queued decodes write into the array */
-    f->verts = grow(f->verts, &f->cap_verts, f->nverts + count, sizeof(GxVertex));
-    const uint8_t* p = vertices;
-    DecodePlan plan;
-    plan_init(&plan, vat);
-    FastPlan fplan;
-    fast_plan_init(&fplan, &plan);
+    /* per-draw setup: the plan (recent plans table, gx_vdec.h), the vertex format slot, the room in the layout's
+     * array; then the decode (queued for the helper or here), then the HUD placement; each timed on its own
+     * (g_vsetup_all, g_vdec_gp_all, g_hud_all; a sync inside is timed by gx_decode_sync and left out here) */
+    uint64_t td = rt_ticks(), dec0 = g_decode_all, dect0 = g_decode_ticks, sync0 = g_sync_all;
+    int hit;
+    PlanEntry* pe = plan_get(&g_plans, g_gx.cp, vat, &hit);
+    if (pe->fmt == ~0u) pe->fmt = vfmt_slot(vat, vertex_size);
+    const uint32_t fmt = pe->fmt;
+    const int layout = pe->fp.layout;
+    const uint32_t vstride = pe->fp.stride;
+    if (f->nvtx[layout] + count > f->cap_vtx[layout]) gx_decode_sync();  /* queued decodes write into the array */
+    f->vtx[layout] = grow(f->vtx[layout], &f->cap_vtx[layout], f->nvtx[layout] + count, vstride);
+    uint8_t* vout = f->vtx[layout] + (size_t)f->nvtx[layout] * vstride;
+    const uint32_t v0ref = VREF(layout, f->nvtx[layout]);
     static int check = -1;
     if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
-    uint64_t td = rt_ticks(), dec0 = g_decode_all;  /* a full helper queue syncs inside: counted once below */
-    uint32_t fmt = vfmt_slot(vat, vertex_size);
     /* 2D in a wide mode: decoded here, the anchor needs the positions (wide_anchor) */
     int anchor = (g_gx.xf_reg[0x26] != 0 && (g_gx.xf_reg[GX_XR_WIDE_FLAGS] & GX_WIDE_HUD_43) && f->wide_k > 1.0f) || wkind;
+    uint64_t tdec = 0;  /* decoding here */
     if (!check) {
-        if (anchor || !dj_queue(&fplan, &f->verts[f->nverts], count, vertices, count * vertex_size, fmt))
-            for (uint32_t i = 0; i < count; i++) decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
-    } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit */
+        if (anchor || !dj_queue(pe, vout, count, vertices, count * vertex_size, fmt)) {
+            uint64_t t = rt_ticks();
+            decode_run(vertices, &pe->fp, vout, count);
+            tdec = rt_ticks() - t;
+        }
+    } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit (the compact vertex expanded) */
         static unsigned long long checked, bad;
+        uint64_t t = rt_ticks();
+        const uint8_t* p = vertices;
         const uint8_t* q = vertices;
         for (uint32_t i = 0; i < count; i++) {
-            GxVertex ref;
-            decode_planned(&q, &plan, &ref);
-            decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
+            GxVtxRef ref, got;
+            decode_planned(&q, &pe->pl, &ref);
+            GxVertex* v = (GxVertex*)(vout + (size_t)i * vstride);
+            decode_fast(&p, &pe->fp, v);
+            gx_vtx_expand(v, layout, &got);
             checked++;
-            if (memcmp(&ref, &f->verts[f->nverts + i], sizeof ref) || p != q) {
+            if (memcmp(&ref, &got, sizeof ref) || p != q) {
                 if (bad++ < 10)
-                    rt_log("[decodecheck] mismatch: vat %d vcd %08X %08X vat %08X %08X %08X, vertex %u (stream %+d)", vat,
+                    rt_log("[decodecheck] mismatch: vat %d vcd %08X %08X vat %08X %08X %08X, vertex %u (stream %+d), %s layout", vat,
                            g_gx.cp[0x50], g_gx.cp[0x60], g_gx.cp[0x70 + vat], g_gx.cp[0x80 + vat], g_gx.cp[0x90 + vat], i,
-                           (int)(p - q));
+                           (int)(p - q), layout == GX_VL_FULL ? "full" : "common");
                 p = q;
             }
         }
         if ((checked & ~0xFFFFFull) != ((checked - count) & ~0xFFFFFull))
             rt_log("[decodecheck] %llu vertices compared, %llu mismatches", checked, bad);
+        tdec = rt_ticks() - t;
     }
-    if (wkind) wide_place(f, f->nverts, count, wkind);
-    else if (anchor) wide_anchor(f, f->nverts, count);
+    uint64_t th = rt_ticks();
+    if (wkind) wide_place(f, v0ref, count, wkind);
+    else if (anchor) wide_anchor(f, v0ref, count);
     {
-        uint64_t d = rt_ticks() - td, synced = g_decode_all - dec0;  /* a sync inside ran other jobs: timed per job */
-        g_decode_ticks += d;
-        g_decode_all = dec0 + d;
+        uint64_t te = rt_ticks(), hud = te - th, d = te - td, synced = g_sync_all - sync0;
+        uint64_t own = tdec + hud + synced, setup = d > own ? d - own : 0;
+        g_decode_ticks = dect0 + d;
+        g_decode_all = dec0 + d;  /* setup, decoding here, any sync inside and the HUD placement, once */
+        g_vsetup_all += setup;
+        g_vdec_gp_all += tdec;
+        g_hud_all += hud;
         VtxFmt* vf = &g_vfmt[fmt];
-        vf->gp_ticks += d > synced ? d - synced : 0;
+        vf->gp_ticks += tdec;
+        vf->setup_ticks += setup;
         vf->verts += count;
         vf->draws++;
     }
     f->idx = grow(f->idx, &f->cap_idx, f->nidx + out_n, sizeof(uint32_t));
     uint32_t* o = f->idx + f->nidx;
-    const uint32_t v0 = f->nverts;
+    const uint32_t v0 = f->nvtx[layout];  /* indices into the layout's own array */
     uint32_t k = 0;
     switch (prim) {
     case 0: case 1:
@@ -1344,10 +1131,11 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     }
     GxCmd* c = push_cmd(GXC_DRAW);
     c->prim = (uint8_t)kind;
+    c->layout = (uint8_t)layout;
     c->a = f->nidx;
     c->b = k;
     memcpy(c->tex, tc.tex, sizeof c->tex);
-    f->nverts += count;
+    f->nvtx[layout] += count;
     f->nidx += k;
     g_verts_total += count;
     g_draws_all++;
@@ -1405,7 +1193,7 @@ static void ov_bbox(const GxFrame* f, const GxCmd* d, const GxUniforms* u, const
     b[0] = b[2] = 1e30f;
     b[1] = b[3] = -1e30f;
     for (uint32_t i = 0; i < d->b; i++) {
-        const GxVertex* v = &f->verts[f->idx[d->a + i]];
+        const GxVertex* v = gx_vtx(f, d->layout, f->idx[d->a + i]);
         uint32_t pm = ((uint32_t)v->pos[3] * 4) & 0xFFC;
         float r[8];
         for (uint32_t k = 0; k < 8; k++) {
@@ -1444,13 +1232,26 @@ static void gx_bounds_frame(const GxFrame* f) {
     void cull_store(uint32_t addr, const float bb[6], int ok);
     int cull_enabled(void);
     if (!cull_enabled()) { g_nbounds = 0; return; }  /* SR_CULL unset: no bounds work at all */
+    /* the draws in index order (their index ranges follow each other): which layout each index refers to */
+    static uint32_t* da; static uint8_t* dl; static uint32_t nda, cap_da, cap_dl;
+    nda = 0;
+    for (uint32_t i = 0; i < f->ncmds; i++) {
+        if (f->cmds[i].type != GXC_DRAW || !f->cmds[i].b) continue;
+        da = grow(da, &cap_da, nda + 1, sizeof *da);
+        dl = grow(dl, &cap_dl, nda + 1, 1);
+        da[nda] = f->cmds[i].a;
+        dl[nda++] = f->cmds[i].layout;
+    }
     for (uint32_t r = 0; r < g_nbounds; r++) {
         const BoundsRange* br = &g_bounds[r];
         if (br->b > f->nidx) continue;
         float bb[6] = {1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f};
         int ok = 1;
-        for (uint32_t i = br->a; i < br->b; i++) {
-            const GxVertex* v = &f->verts[f->idx[i]];
+        uint32_t lo = 0, hi = nda;  /* the last draw starting at or before br->a */
+        while (hi - lo > 1) { uint32_t m = (lo + hi) / 2; if (da[m] <= br->a) lo = m; else hi = m; }
+        for (uint32_t i = br->a, d = lo; i < br->b; i++) {
+            while (d + 1 < nda && da[d + 1] <= i) d++;
+            const GxVertex* v = gx_vtx(f, nda ? dl[d] : GX_VL_COMMON, f->idx[i]);
             if (v->pos[3] != 0.0f) ok = 0;  /* another position matrix (skinned): never culled */
             for (int k = 0; k < 3; k++) {
                 if (v->pos[k] < bb[k]) bb[k] = v->pos[k];
@@ -1479,7 +1280,7 @@ static void gx_cull_stats(const GxFrame* f) {
         float P0 = fbits(u->xfr[0x20]), P1 = fbits(u->xfr[0x21]), P2 = fbits(u->xfr[0x22]), P3 = fbits(u->xfr[0x23]);
         unsigned out_l = 1, out_r = 1, out_b = 1, out_t = 1, behind = 1;
         for (uint32_t k = 0; k < d->b; k++) {
-            const GxVertex* v = &f->verts[f->idx[d->a + k]];
+            const GxVertex* v = gx_vtx(f, d->layout, f->idx[d->a + k]);
             uint32_t pm = ((uint32_t)v->pos[3] * 4) & 0xFFC;
             float r[12];
             for (uint32_t j = 0; j < 12; j++) {
@@ -1701,9 +1502,9 @@ static void local_hud_frame(GxFrame* f) {
                 i, d->owner, d->tex, d->b[0], d->b[1], d->b[2], d->b[3], d->move, d->cover);
             if (d->owner >= 0 || d->cover) {
                 for (uint32_t j = 0; j < c.b; j++)
-                    f->verts[f->idx[c.a + j]].nrm[3] = d->cover ? GX_ANCHOR_STRETCH : GX_ANCHOR_MIDDLE;
+                    gx_vtx(f, c.layout, f->idx[c.a + j])->nrm[3] = d->cover ? GX_ANCHOR_STRETCH : GX_ANCHOR_MIDDLE;
             } else if (d->b[1] - d->b[0] < 1.5f && d->b[3] - d->b[2] < 1.8f) {
-                for (uint32_t j = 0; j < c.b; j++) f->verts[f->idx[c.a + j]].nrm[3] = GX_ANCHOR_MIDDLE;
+                for (uint32_t j = 0; j < c.b; j++) gx_vtx(f, c.layout, f->idx[c.a + j])->nrm[3] = GX_ANCHOR_MIDDLE;
             }
             if (d->move != 0.0f) {
                 unsigned j = 0;
@@ -1786,7 +1587,7 @@ static void ownview_frame(GxFrame* f, int me) {
             /* its picture is a copy of the whole screen (now all this player's), of which it shows its half: the
              * picture coordinates (t, through texture matrix 0) are stretched to the whole copy too, the half's
              * outer edge kept (player 1: t0 stays, t1 -> 2 t1 - t0; player 2 the other way) */
-            const GxVertex* v0 = &f->verts[f->idx[c->a]];
+            const GxVertex* v0 = gx_vtx(f, c->layout, f->idx[c->a]);
             uint32_t a = ((uint32_t)v0->tmtx[0] * 4u) & 0xFFC;
             uint32_t info = f->unis[cu].xfr[0x40];
             if (ct < 0 || ((info >> 4) & 7) != 0 || a + 8 > GX_XFM_CHUNKS * GX_XFM_CHUNK || (a + 4) / GX_XFM_CHUNK != (a + 7) / GX_XFM_CHUNK)
@@ -1797,7 +1598,7 @@ static void ownview_frame(GxFrame* f, int me) {
                 r[k] = fbits(f->xchunks[(size_t)f->xtabs[ct].xtab[w / GX_XFM_CHUNK] * GX_XFM_CHUNK + w % GX_XFM_CHUNK]);
             }
             for (uint32_t k = 0; k < c->b; k++) {
-                const GxVertex* v = &f->verts[f->idx[c->a + k]];
+                const GxVertex* v = gx_vtx(f, c->layout, f->idx[c->a + k]);
                 float tt = r[0] * v->tex[0][0] + r[1] * v->tex[0][1] + r[2] + r[3];
                 if (tt < lo) lo = tt;
                 if (tt > hi) hi = tt;
@@ -2188,9 +1989,19 @@ static void efb_copy(uint32_t v) {
                            (g_tsnap_used - u0) / 120.0, (g_tsnap_missed - m0) / 120.0);
                     u0 = g_tsnap_used; m0 = g_tsnap_missed;
                 }
-                rt_log("[perf]   draw processing parts: vertex decode %.2f ms/frame (+ %.2f on the helper thread), state snapshots %.2f ms/frame (%u/frame)",
-                       g_decode_ticks * 1000.0 / 40500000.0 / 120,
-                       atomic_exchange(&g_dj_helper_ticks, 0) * 1000.0 / 40500000.0 / 120, g_state_ticks * 1000.0 / 40500000.0 / 120, g_state_pushes / 120);
+                {   /* vertex decode in parts (ms/frame): per-draw setup, decoding on this thread, waiting for the
+                     * helper, HUD placement; and how often a draw's plan was reused from the recent plans table */
+                    static uint64_t su0, dg0, dw0, hu0, ph0, pm0;
+                    uint64_t ph = g_plans.hits, pm = g_plans.misses;
+                    rt_log("[perf]   draw processing parts: vertex decode %.2f ms/frame [per-draw setup %.2f, decoding on this thread "
+                           "%.2f, waiting for the helper %.2f, HUD placement %.2f] (+ %.2f on the helper thread), state snapshots "
+                           "%.2f ms/frame (%u/frame); draw plans per frame: %.0f reused, %.0f made",
+                           g_decode_ticks * 1000.0 / 40500000.0 / 120, (g_vsetup_all - su0) * ms, (g_vdec_gp_all - dg0) * ms,
+                           (g_decwait_all - dw0) * ms, (g_hud_all - hu0) * ms,
+                           atomic_exchange(&g_dj_helper_ticks, 0) * 1000.0 / 40500000.0 / 120, g_state_ticks * 1000.0 / 40500000.0 / 120,
+                           g_state_pushes / 120, (ph - ph0) / 120.0, (pm - pm0) / 120.0);
+                    su0 = g_vsetup_all; dg0 = g_vdec_gp_all; dw0 = g_decwait_all; hu0 = g_hud_all; ph0 = ph; pm0 = pm;
+                }
                 g_decode_ticks = g_state_ticks = 0;
                 g_state_pushes = 0;
                 rt_log("[perf]   EFB copies to textures/frame %.1f, from depth %.1f, target format codes seen %04X",
@@ -2288,6 +2099,11 @@ void gx_perf_totals(PerfTotals* t) {
     t->gp_state = LD(g_state_all);
     t->gp_tex = LD(g_tex_total);
     t->gp_helper = atomic_load_explicit(&g_dj_helper_all, memory_order_relaxed);
+    t->gp_vsetup = LD(g_vsetup_all);
+    t->gp_vdec = LD(g_vdec_gp_all);
+    t->gp_hud = LD(g_hud_all);
+    t->plan_hits = LD(g_plans.hits);
+    t->plan_misses = LD(g_plans.misses);
     uint64_t gx_ring_wait_total(void);
     t->ring_wait = gx_ring_wait_total();
     t->draws = LD(g_draws_all);

@@ -201,6 +201,10 @@ static volatile double g_gpu_ms_avg = -1.0;  /* smoothed, for frame_pacing.c */
 
 /* running totals for the slow-second lines (platform_switch.c reads them once a second; render thread writes) */
 static uint64_t g_tot_setup_ns, g_tot_list_ns, g_tot_upload_ns, g_tot_overlay_ns;  /* parts of execute() */
+/* of the setup: the copies into the frame's GPU memory (perf_diag.h RTC_*), ns and bytes, and the register blocks and
+ * chunk tables copied; running totals, and the same for the [deko3d] lines (every 120 frames) */
+static uint64_t g_tot_copy_ns[RTC_PARTS], g_tot_copy_bytes[RTC_PARTS], g_tot_unis, g_tot_xtabs;
+static uint64_t g_win_copy_ns[RTC_PARTS], g_win_copy_bytes[RTC_PARTS], g_win_unis, g_win_xtabs;
 static uint64_t g_tot_shown, g_tot_frames, g_tot_busy_ns, g_tot_gpu_wait_ns, g_tot_gpu_frames, g_tot_gpu_ns,
     g_tot_prims, g_tot_frag, g_tot_uploads, g_tot_upload_bytes, g_tot_split_frames, g_tot_part_ns[GPU_PARTS];
 
@@ -276,6 +280,12 @@ void render_perf_totals(PerfTotals* t) {
     t->rt_list_ns = LD(g_tot_list_ns);
     t->rt_upload_ns = LD(g_tot_upload_ns);
     t->rt_overlay_ns = LD(g_tot_overlay_ns);
+    for (int k = 0; k < RTC_PARTS; k++) {
+        t->rt_copy_ns[k] = LD(g_tot_copy_ns[k]);
+        t->rt_copy_bytes[k] = LD(g_tot_copy_bytes[k]);
+    }
+    t->rt_unis = LD(g_tot_unis);
+    t->rt_xtabs = LD(g_tot_xtabs);
     t->gpu_frames = LD(g_tot_gpu_frames);
     t->gpu_ns = LD(g_tot_gpu_ns);
     for (int k = 0; k < GPU_PARTS; k++) t->gpu_part_ns[k] = LD(g_tot_part_ns[k]);
@@ -701,8 +711,9 @@ static void bind_textures(const GxCmd* c, const GxUniforms* u) {
 typedef struct PpImg { DkImage image; DkImageView view; uint32_t off, size, slot, w, h; int live; } PpImg;
 static PpImg g_pp_efb, g_pp_scene, g_pp_bl[4], g_pp_fsr;  /* g_pp_efb: a descriptor for sampling the EFB */
 static uint8_t* g_fr_cpu;
-static DkGpuAddr g_fr_gpu, g_fr_vb, g_fr_ib;
-static uint32_t g_fr_vbytes;
+static DkGpuAddr g_fr_gpu, g_fr_vb[GX_VLAYOUTS], g_fr_zero, g_fr_ib;
+static uint32_t g_fr_vbytes[GX_VLAYOUTS];
+static int g_fr_layout;  /* the vertex layout bound now (gx_bind_vtx) */
 static int g_post_logged, g_fsr_logged;
 enum { PB_OPAQUE, PB_SCREEN };
 
@@ -802,28 +813,46 @@ static void pp_quad(const DkShader* fs, const PpImg* tex, uint32_t samp, int ble
     g_st_valid = 0;
 }
 
+/* the GX vertex input of one layout (gx_render.h GxVertex): the shader's inputs (gx.vert a_pos .. a_tm1) are
+ * unchanged vec4s; colours are read as unorm8 (n / 255), texture matrix indices as uscaled bytes (the whole number),
+ * the rest as floats. Buffer 0 is the layout's vertex array; in the common layout a_tex23, a_tex45 and a_tex67 read
+ * buffer 1, sixteen zero bytes read per instance (divisor 1; every draw is one instance): 0, as before. */
+static void gx_bind_vtx(int layout) {
+    static const struct { uint16_t off; uint8_t size, type; } k[10] = {
+        {offsetof(GxVertex, pos), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, nrm), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, col[0]), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm},
+        {offsetof(GxVertex, col[1]), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm},
+        {offsetof(GxVertex, tex[0]), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, tex[2]), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, tex[4]), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, tex[6]), DkVtxAttribSize_4x32, DkVtxAttribType_Float},
+        {offsetof(GxVertex, tmtx[0]), DkVtxAttribSize_4x8, DkVtxAttribType_Uscaled},
+        {offsetof(GxVertex, tmtx[4]), DkVtxAttribSize_4x8, DkVtxAttribType_Uscaled}};
+    DkVtxAttribState attrs[10];
+    for (int i = 0; i < 10; i++) {
+        int zero = layout == GX_VL_COMMON && i >= 5 && i <= 7;
+        memset(&attrs[i], 0, sizeof attrs[i]);
+        attrs[i].bufferId = zero ? 1 : 0;
+        attrs[i].offset = zero ? 0 : k[i].off;
+        attrs[i].size = (DkVtxAttribSize)k[i].size;
+        attrs[i].type = (DkVtxAttribType)k[i].type;
+    }
+    dkCmdBufBindVtxAttribState(g_cmd, attrs, 10);
+    DkVtxBufferState vb[2] = {{gx_vstride(layout), 0}, {16, 1}};
+    dkCmdBufBindVtxBufferState(g_cmd, vb, 2);
+    DkBufExtents ext[2] = {{g_fr_vb[layout], g_fr_vbytes[layout] ? g_fr_vbytes[layout] : 16}, {g_fr_zero, 16}};
+    dkCmdBufBindVtxBuffers(g_cmd, 0, ext, 2);
+    g_fr_layout = layout;
+}
+
 /* the GX draw setup again after a pass (execute binds it once per frame) */
 static void gx_rebind(const GxUniforms* cur) {
     DkImageView const* targets[1] = {&g_efb_view};
     dkCmdBufBindRenderTargets(g_cmd, targets, 1, &g_efb_depth_view);
     DkShader const* shaders[2] = {ab_vsh(), g_fsh_bound};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    static const uint32_t offs[10] = {
-        offsetof(GxVertex, pos), offsetof(GxVertex, nrm), offsetof(GxVertex, col[0]), offsetof(GxVertex, col[1]),
-        offsetof(GxVertex, tex[0]), offsetof(GxVertex, tex[2]), offsetof(GxVertex, tex[4]), offsetof(GxVertex, tex[6]),
-        offsetof(GxVertex, tmtx[0]), offsetof(GxVertex, tmtx[4])};
-    DkVtxAttribState attrs[10];
-    for (int i = 0; i < 10; i++) {
-        memset(&attrs[i], 0, sizeof attrs[i]);
-        attrs[i].bufferId = 0;
-        attrs[i].offset = offs[i];
-        attrs[i].size = DkVtxAttribSize_4x32;
-        attrs[i].type = DkVtxAttribType_Float;
-    }
-    dkCmdBufBindVtxAttribState(g_cmd, attrs, 10);
-    DkVtxBufferState vb = {sizeof(GxVertex), 0};
-    dkCmdBufBindVtxBufferState(g_cmd, &vb, 1);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, g_fr_vb, g_fr_vbytes ? g_fr_vbytes : 16);
+    gx_bind_vtx(g_fr_layout);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, g_fr_ib);
     g_st_valid = 0;
     if (cur) apply_state(cur);
@@ -1425,18 +1454,32 @@ static void execute(GxFrame* f) {
     gs_begin();
     g_vtx_off = g_stage_off = 0;
 
-    /* vertices */
-    uint32_t vbytes = f->nverts * (uint32_t)sizeof(GxVertex);
-    if (vbytes > SLOT_VTX) {
-        rt_log("[deko3d] frame has %u vertices, more than the buffer holds; truncated", f->nverts);
-        vbytes = SLOT_VTX / sizeof(GxVertex) * sizeof(GxVertex);
+    /* vertices: sixteen zero bytes (the common layout's missing texture coordinates, gx_bind_vtx), then each
+     * layout's array at a 256-byte boundary; a layout whose array does not fit is cut, and its draws dropped */
+    uint64_t tc0 = armGetSystemTick();
+    memset(cpu + SLOT_CMD, 0, 16);
+    uint32_t voff[GX_VLAYOUTS], vbytes[GX_VLAYOUTS], vwhole[GX_VLAYOUTS], vend = SLOT_CMD + 256;
+    for (int l = 0; l < GX_VLAYOUTS; l++) {
+        uint32_t st = gx_vstride(l), room = SLOT_CMD + SLOT_VTX - vend;
+        voff[l] = vend;
+        vbytes[l] = f->nvtx[l] * st;
+        vwhole[l] = vbytes[l] <= room;
+        if (!vwhole[l]) {
+            rt_log("[deko3d] frame has %u vertices of the %s layout, more than the buffer holds; truncated, their draws dropped",
+                   f->nvtx[l], l == GX_VL_FULL ? "full" : "common");
+            vbytes[l] = room / st * st;
+        }
+        memcpy(cpu + voff[l], f->vtx[l], vbytes[l]);
+        vend = (voff[l] + vbytes[l] + 255) & ~255u;
+        if (vend > SLOT_CMD + SLOT_VTX) vend = SLOT_CMD + SLOT_VTX;
     }
-    memcpy(cpu + SLOT_CMD, f->verts, vbytes);
+    uint64_t tc1 = armGetSystemTick();
     /* the index lists, after the vertices (draws past what fits are dropped) */
-    uint32_t ioff = (SLOT_CMD + vbytes + 255) & ~255u;
+    uint32_t ioff = vend;
     uint32_t icap = (SLOT_CMD + SLOT_VTX - ioff) / 4, ncopy = f->nidx < icap ? f->nidx : icap;
     if (ncopy < f->nidx) rt_log("[deko3d] frame has %u indices, more than the buffer holds; truncated", f->nidx);
     memcpy(cpu + ioff, f->idx, (size_t)ncopy * 4);
+    uint64_t tc2 = armGetSystemTick();
 
     /* XF memory: one image per chunk table (state), bound as the vertex shader's uniform buffer 1 */
     uint32_t xoff = SLOT_CMD + SLOT_VTX + SLOT_UBO + SLOT_STAGE;
@@ -1457,6 +1500,7 @@ static void execute(GxFrame* f) {
             else memset(dst + k * GX_XFM_CHUNK * 4, 0, GX_XFM_CHUNK * 4);
         }
     }
+    uint64_t tc3 = armGetSystemTick();
 
     /* textures this frame uses: created and uploaded before any draw */
     for (uint32_t i = 0; i < f->ncmds; i++)
@@ -1472,25 +1516,11 @@ static void execute(GxFrame* f) {
     g_fsh_bound = &g_fsh;
     dkCmdBufBindImageDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_desc), MAX_IMAGES);
     dkCmdBufBindSamplerDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_desc) + MAX_IMAGES * sizeof(DkImageDescriptor), NUM_SAMPLERS);
-    static const uint32_t offs[10] = {
-        offsetof(GxVertex, pos), offsetof(GxVertex, nrm), offsetof(GxVertex, col[0]), offsetof(GxVertex, col[1]),
-        offsetof(GxVertex, tex[0]), offsetof(GxVertex, tex[2]), offsetof(GxVertex, tex[4]), offsetof(GxVertex, tex[6]),
-        offsetof(GxVertex, tmtx[0]), offsetof(GxVertex, tmtx[4])};
-    DkVtxAttribState attrs[10];
-    for (int i = 0; i < 10; i++) {
-        memset(&attrs[i], 0, sizeof attrs[i]);
-        attrs[i].bufferId = 0;
-        attrs[i].offset = offs[i];
-        attrs[i].size = DkVtxAttribSize_4x32;
-        attrs[i].type = DkVtxAttribType_Float;
-    }
-    dkCmdBufBindVtxAttribState(g_cmd, attrs, 10);
-    DkVtxBufferState vb = {sizeof(GxVertex), 0};
-    dkCmdBufBindVtxBufferState(g_cmd, &vb, 1);
-    dkCmdBufBindVtxBuffer(g_cmd, 0, gpu + SLOT_CMD, vbytes ? vbytes : 16);
+    g_fr_cpu = cpu, g_fr_gpu = gpu, g_fr_zero = gpu + SLOT_CMD, g_fr_ib = gpu + ioff;  /* gx_bind_vtx, gx_rebind */
+    for (int l = 0; l < GX_VLAYOUTS; l++) g_fr_vb[l] = gpu + voff[l], g_fr_vbytes[l] = vbytes[l];
+    gx_bind_vtx(GX_VL_COMMON);  /* again only when a draw's layout differs */
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, gpu + ioff);
     if (AB_SSBO) dkCmdBufBindStorageBuffer(g_cmd, DkStage_Vertex, 0, gpu + xoff, xbytes ? xbytes : 256);
-    g_fr_cpu = cpu, g_fr_gpu = gpu, g_fr_vb = gpu + SLOT_CMD, g_fr_ib = gpu + ioff, g_fr_vbytes = vbytes;  /* gx_rebind */
 
     /* the register blocks and chunk tables, uploaded once each at the uniform buffer alignment;
      * STATE commands bind them by index */
@@ -1498,10 +1528,25 @@ static void execute(GxFrame* f) {
     const uint32_t xstride = ((uint32_t)sizeof(GxXTab) + DK_UNIFORM_BUF_ALIGNMENT - 1) & ~(DK_UNIFORM_BUF_ALIGNMENT - 1);
     uint32_t uoff = SLOT_CMD + SLOT_VTX, xoff_ubo = uoff + f->nunis * ustride;
     int ubo_ok = f->nunis * ustride + f->nxtabs * xstride <= SLOT_UBO;
+    uint64_t tc4 = armGetSystemTick();
     if (ubo_ok) {
         for (uint32_t i = 0; i < f->nunis; i++) memcpy(cpu + uoff + i * ustride, &f->unis[i], sizeof(GxUniforms));
         for (uint32_t i = 0; i < f->nxtabs; i++) memcpy(cpu + xoff_ubo + i * xstride, &f->xtabs[i], sizeof(GxXTab));
-    } else {
+    }
+    {   /* the copies' times and sizes ([slow] render section, [deko3d] lines) */
+        uint64_t tc5 = armGetSystemTick();
+        uint64_t ns[RTC_PARTS] = {armTicksToNs(tc1 - tc0), armTicksToNs(tc2 - tc1), armTicksToNs(tc3 - tc2), armTicksToNs(tc5 - tc4)};
+        uint64_t by[RTC_PARTS] = {(uint64_t)vbytes[GX_VL_COMMON] + vbytes[GX_VL_FULL], (uint64_t)ncopy * 4,
+                                  (uint64_t)nximg * XF_IMAGE_BYTES + (g_ab_on == 1 ? xbytes : 0),
+                                  ubo_ok ? (uint64_t)f->nunis * sizeof(GxUniforms) + (uint64_t)f->nxtabs * sizeof(GxXTab) : 0};
+        for (int k = 0; k < RTC_PARTS; k++) {
+            g_tot_copy_ns[k] += ns[k], g_win_copy_ns[k] += ns[k];
+            g_tot_copy_bytes[k] += by[k], g_win_copy_bytes[k] += by[k];
+        }
+        g_tot_unis += f->nunis, g_win_unis += f->nunis;
+        g_tot_xtabs += f->nxtabs, g_win_xtabs += f->nxtabs;
+    }
+    if (!ubo_ok) {
         static int warned;
         if (!warned++) rt_log("[deko3d] a frame's states (%u register blocks, %u chunk tables) overflow the uniform area: dropped",
                               f->nunis, f->nxtabs);
@@ -1566,7 +1611,8 @@ static void execute(GxFrame* f) {
             break;
         }
         case GXC_DRAW:
-            if (!cur || c->a + c->b > ncopy || vbytes < f->nverts * (uint32_t)sizeof(GxVertex)) break;
+            if (!cur || c->a + c->b > ncopy || c->layout >= GX_VLAYOUTS || !vwhole[c->layout]) break;
+            if (c->layout != g_fr_layout) gx_bind_vtx(c->layout);
             bind_textures(c, cur);
             dkCmdBufDrawIndexed(g_cmd, c->prim == GXP_TRIANGLES ? DkPrimitive_Triangles
                                        : c->prim == GXP_LINES   ? DkPrimitive_Lines
@@ -1678,6 +1724,14 @@ static void execute(GxFrame* f) {
             memset(g_gs_ms, 0, sizeof g_gs_ms);
             g_gs_frames = g_gs_overs = 0;
         }
+        rt_log("[deko3d]   recording copies per frame: vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms "
+               "%.2f MB, register blocks and chunk tables %.2f ms %.2f MB (%.0f register blocks, %.0f chunk tables)",
+               g_win_copy_ns[RTC_VTX] / 120.0 / 1e6, g_win_copy_bytes[RTC_VTX] / 120.0 / 1048576.0, g_win_copy_ns[RTC_IDX] / 120.0 / 1e6,
+               g_win_copy_bytes[RTC_IDX] / 120.0 / 1048576.0, g_win_copy_ns[RTC_XFI] / 120.0 / 1e6, g_win_copy_bytes[RTC_XFI] / 120.0 / 1048576.0,
+               g_win_copy_ns[RTC_UBO] / 120.0 / 1e6, g_win_copy_bytes[RTC_UBO] / 120.0 / 1048576.0, g_win_unis / 120.0, g_win_xtabs / 120.0);
+        memset(g_win_copy_ns, 0, sizeof g_win_copy_ns);
+        memset(g_win_copy_bytes, 0, sizeof g_win_copy_bytes);
+        g_win_unis = g_win_xtabs = 0;
         if (!g_ab_on) pt_log(0, "");
         g_gpu_ns_sum = g_gpu_ns_max = 0;
         g_gpu_n = 0;

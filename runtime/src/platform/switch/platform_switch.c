@@ -921,7 +921,7 @@ static uint64_t g_sampler_cpu_ns;  /* the sampler thread's own CPU time (rt_thre
 /* vertex formats: the totals last second, and their growth in slow seconds (this window, the session) */
 static VtxFmtTotals g_vf_prev[VFMT_SLOTS], g_vf_now[VFMT_SLOTS];
 static unsigned g_vf_prev_n;
-static struct { uint64_t verts, draws, ticks; } g_vf_win[VFMT_SLOTS], g_vf_ses[VFMT_SLOTS];
+static struct { uint64_t verts, draws, ticks, setup; } g_vf_win[VFMT_SLOTS], g_vf_ses[VFMT_SLOTS];
 static VtxFmtTotals g_vf_key[VFMT_SLOTS];  /* the layout of each slot (index as in g_vf_now) */
 
 static const char* prof_tag(uint32_t fn) {
@@ -949,23 +949,23 @@ static void prof_top_log(const char* tag, const char* what, const ProfTable* t, 
 
 static void vf_top_log(const char* tag, const char* what, const __typeof__(g_vf_win[0])* acc) {
     uint64_t all = 0;
-    for (unsigned i = 0; i < VFMT_SLOTS; i++) all += acc[i].ticks;
+    for (unsigned i = 0; i < VFMT_SLOTS; i++) all += acc[i].ticks + acc[i].setup;
     if (!all) return;
-    rt_log("[%s] %s: vertex formats by decode time (GP thread and helper), top 5 of %.1f ms:", tag, what, all / 40500.0);
+    rt_log("[%s] %s: vertex formats by decode and setup time (decode on the GP thread and the helper, setup per draw on the "
+           "GP thread), top 5 of %.1f ms:", tag, what, all / 40500.0);
     static uint8_t taken[VFMT_SLOTS];
     memset(taken, 0, sizeof taken);
     for (int k = 0; k < 5; k++) {
         uint64_t best = 0;
         unsigned bi = 0;
         for (unsigned i = 0; i < VFMT_SLOTS; i++)
-            if (!taken[i] && acc[i].ticks > best) { best = acc[i].ticks; bi = i; }
+            if (!taken[i] && acc[i].ticks + acc[i].setup > best) { best = acc[i].ticks + acc[i].setup; bi = i; }
         if (!best) break;
         taken[bi] = 1;
-        char d[256];
+        char d[256], t[200];
         vtxfmt_describe(&g_vf_key[bi], d, sizeof d);
-        rt_log("[%s]   %5.1f%%  %.1f ms, %llu vertices in %llu draws (%.0f ns/vertex)  %s", tag, 100.0 * best / all,
-               best / 40500.0, (unsigned long long)acc[bi].verts, (unsigned long long)acc[bi].draws,
-               acc[bi].verts ? best * 1e9 / 40500000.0 / acc[bi].verts : 0.0, d);
+        vtxfmt_timing(acc[bi].ticks, acc[bi].setup, acc[bi].verts, acc[bi].draws, g_vf_key[bi].layout, t, sizeof t);
+        rt_log("[%s]   %5.1f%%  %s  %s", tag, 100.0 * best / all, t, d);
     }
 }
 
@@ -1030,12 +1030,23 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     double drawx = draw > take ? draw - take : 0, parse = busy > drawx ? busy - drawx : 0;
     double dec = (b->gp_dec - a->gp_dec) * tk / gp, decw = (b->gp_dec_wait - a->gp_dec_wait) * tk / gp;
     double helper = (b->gp_helper - a->gp_helper) * tk / gp, state = (b->gp_state - a->gp_state) * tk / gp;
+    double vsetup = (b->gp_vsetup - a->gp_vsetup) * tk / gp, vdec = (b->gp_vdec - a->gp_vdec) * tk / gp;
+    double hud = (b->gp_hud - a->gp_hud) * tk / gp;
+    double phit = (b->plan_hits - a->plan_hits) / gp, pmiss = (b->plan_misses - a->plan_misses) / gp;
     double tex = (b->gp_tex - a->gp_tex) * tk / gp, gpwait = (b->gp_wait - a->gp_wait) * tk / gp;
     double rbusy = (b->rt_busy_ns - a->rt_busy_ns) / 1e6 / rt, rwait = (b->rt_gpu_wait_ns - a->rt_gpu_wait_ns) / 1e6 / rt;
     double rrec = rbusy > rwait ? rbusy - rwait : 0;  /* recording: execute() less its wait for the GPU */
     double rsetup = (b->rt_setup_ns - a->rt_setup_ns) / 1e6 / rt, rlist = (b->rt_list_ns - a->rt_list_ns) / 1e6 / rt;
     double rup = (b->rt_upload_ns - a->rt_upload_ns) / 1e6 / rt, rov = (b->rt_overlay_ns - a->rt_overlay_ns) / 1e6 / rt;
     double rother = rrec > rsetup + rlist + rov ? rrec - rsetup - rlist - rov : 0;
+    double cms[RTC_PARTS], cmb[RTC_PARTS], csum = 0;  /* the copies: ms and MB per frame */
+    for (int k = 0; k < RTC_PARTS; k++) {
+        cms[k] = (b->rt_copy_ns[k] - a->rt_copy_ns[k]) / 1e6 / rt;
+        cmb[k] = (b->rt_copy_bytes[k] - a->rt_copy_bytes[k]) / 1048576.0 / rt;
+        csum += cms[k];
+    }
+    double cother = rsetup > csum ? rsetup - csum : 0;  /* texture preparation, binding, the bloom scan */
+    double nunis = (b->rt_unis - a->rt_unis) / rt, nxtabs = (b->rt_xtabs - a->rt_xtabs) / rt;
     double gpu = (b->gpu_ns - a->gpu_ns) / 1e6 / gu;
     double part[GPU_PARTS];
     for (int k = 0; k < GPU_PARTS; k++) part[k] = (b->gpu_part_ns[k] - a->gpu_part_ns[k]) / 1e6 / sp;
@@ -1050,17 +1061,21 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     platform_clocks_str(clk, sizeof clk);  /* ", CPU x / GPU y / memory z MHz handheld" */
     const char* an = pso_area_name(b->area);
     rt_log("[slow] %.0f s: %.1f fps shown%s, %llu profiler samples | game thread %.1f ms/frame work (of it waiting for "
-           "the GP ring %.1f), guest idle %.1f (%.0f game frames) | GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f (waiting for the helper %.1f) + helper "
-           "%.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f (%.0f frames) | "
-           "render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f, draw list %.1f "
+           "the GP ring %.1f), guest idle %.1f (%.0f game frames) | GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f "
+           "[per-draw setup %.2f, decoding on this thread %.2f, waiting for the helper %.2f, HUD placement %.2f; draw plans per frame "
+           "%.0f reused, %.0f made] + helper %.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f "
+           "(%.0f frames) | render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f "
+           "[vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms %.2f MB, register blocks and chunk tables "
+           "%.2f ms %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk tables], draw list %.1f "
            "of it texture uploads %.1f, overlay and present %.1f, other %.1f) | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
            "options %.1f, upscale / present %.1f | per frame %.0f draws, %.0f vertices, %.0f primitives, %.0f fragment "
            "shader runs, EFB copies %.1f (from depth %.1f), indirect-texture draws %.1f, Z-texture draws %.1f | this "
            "second %llu texture uploads (%llu KB), %llu textures decoded, disc %llu KB |%s, internal %.2fx, %s | floor %u, "
            "area 0x%02X %s (%s) | largest of the parallel per-frame times: %s%s",
            now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", (unsigned long long)samples, work, ring,
-           idle, flips, busy, parse, dec, decw, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec, rsetup, rlist, rup, rov,
-           rother, gpu, part[0], part[1], part[2], part[3],
+           idle, flips, busy, parse, dec, vsetup, vdec, decw, hud, phit, pmiss, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec,
+           rsetup, cms[RTC_VTX], cmb[RTC_VTX], cms[RTC_IDX], cmb[RTC_IDX], cms[RTC_XFI], cmb[RTC_XFI], cms[RTC_UBO], cmb[RTC_UBO],
+           cother, nunis, nxtabs, rlist, rup, rov, rother, gpu, part[0], part[1], part[2], part[3],
            (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,
            (b->efb_copies - a->efb_copies) / gp, (b->efb_copy_z - a->efb_copy_z) / gp, (b->ind_draws - a->ind_draws) / gp,
            (b->ztex_draws - a->ztex_draws) / gp, (unsigned long long)(b->tex_uploads - a->tex_uploads),
@@ -1118,14 +1133,17 @@ static void perf_second(void) {
             for (unsigned j = 0; j < g_vf_prev_n && !p; j++)
                 if (!memcmp(&g_vf_prev[j], c, 6 * sizeof(uint32_t))) p = &g_vf_prev[j];
             uint64_t dv = c->verts - (p ? p->verts : 0), dd = c->draws - (p ? p->draws : 0), dt = c->ticks - (p ? p->ticks : 0);
-            if (!dt && !dv) continue;
+            uint64_t ds = c->setup_ticks - (p ? p->setup_ticks : 0);
+            if (!dt && !dv && !ds) continue;
             /* the accumulators are kept by layout too (g_vf_key) */
             unsigned k = 0;
-            while (k < VFMT_SLOTS && (g_vf_ses[k].ticks || g_vf_ses[k].verts) && memcmp(&g_vf_key[k], c, 6 * sizeof(uint32_t))) k++;
+            while (k < VFMT_SLOTS && (g_vf_ses[k].ticks || g_vf_ses[k].verts || g_vf_ses[k].setup) &&
+                   memcmp(&g_vf_key[k], c, 6 * sizeof(uint32_t)))
+                k++;
             if (k == VFMT_SLOTS) continue;
             g_vf_key[k] = *c;
-            g_vf_win[k].verts += dv; g_vf_win[k].draws += dd; g_vf_win[k].ticks += dt;
-            g_vf_ses[k].verts += dv; g_vf_ses[k].draws += dd; g_vf_ses[k].ticks += dt;
+            g_vf_win[k].verts += dv; g_vf_win[k].draws += dd; g_vf_win[k].ticks += dt; g_vf_win[k].setup += ds;
+            g_vf_ses[k].verts += dv; g_vf_ses[k].draws += dd; g_vf_ses[k].ticks += dt; g_vf_ses[k].setup += ds;
         }
     } else if (kind != SEC_SKIP) {
         prof_table_merge(&g_ps_norm, &g_ps_sec);

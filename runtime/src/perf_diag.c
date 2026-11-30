@@ -236,3 +236,11 @@ void vtxfmt_describe(const VtxFmtTotals* f, char* out, size_t n) {
     PUT(" (VCD %08X %08X VAT %08X %08X %08X)", lo, hi, a, b, c);
 #undef PUT
 }
+
+void vtxfmt_timing(uint64_t dec_ticks, uint64_t setup_ticks, uint64_t verts, uint64_t draws, uint32_t layout, char* out, size_t n) {
+    const double ms = 1.0 / 40500.0;  /* ticks -> ms */
+    snprintf(out, n, "%.1f ms (decode %.1f, setup %.1f), %llu vertices in %llu draws, decode %.0f ns/vertex, setup %.2f us/draw, %s layout",
+             (dec_ticks + setup_ticks) * ms, dec_ticks * ms, setup_ticks * ms, (unsigned long long)verts, (unsigned long long)draws,
+             verts ? dec_ticks * ms * 1e6 / (double)verts : 0.0, draws ? setup_ticks * ms * 1e3 / (double)draws : 0.0,
+             layout == 1 ? "full" : "common");
+}

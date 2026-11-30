@@ -1,5 +1,59 @@
 # Progress log (newest first)
 
+## 2026-11-30: Smaller decoded vertices, reused draw plans, split vertex and copy timers (test build, not yet run on the console)
+
+Measured before (VR Spaceship, 26 fps, about 6,700 draws and 58,000 vertices a frame): GP thread 27.3 ms a frame, of
+it vertex decode 12.8 ms plus 10.7 ms on the decode helper; render thread recording 20.1 ms, of it vertex and state
+copies 12.3 ms; about 1,450 state snapshots a frame; most draws 4 to 9 vertices. The three changes approved:
+
+- Smaller decoded vertex (gx_render.h GxVertex, 160 bytes before). Two layouts, each draw in one (GxCmd.layout), each
+  layout in its own array (GxFrame.vtx / nvtx):
+  common, 64 bytes: pos f32x4 @0 (w = matrix index), nrm f32x4 @16 (w = the wide screen anchor code, which gx.vert
+  reads, so it stays a float), col0 / col1 4 x u8 @32 / @36, tmtx 8 x u8 @40, tex0 / tex1 f32x2 @48 / @56;
+  full, 112 bytes: the same plus tex2..7 f32x2 @64..@104, for draws whose vertex format has any of texture
+  coordinates 2..7. The common layout is the first 64 bytes of the full one.
+  gx.vert is unchanged: only the attribute formats changed. Colours are the 0..255 channel values the decoder's tables
+  gave, read as unorm8 (n / 255); matrix indices are read as uscaled bytes (the same whole number). In the common
+  layout a_tex23 / a_tex45 / a_tex67 read 0 as before: deko3d binds a second vertex buffer of 16 zero bytes read per
+  instance (divisor 1), GL leaves those attributes disabled and sets their generic values to (0, 0, 0, 0). The renderers switch attribute state
+  and vertex buffer only when a draw's layout differs from the one before. Every reader of the vertices (wide screen
+  anchors, HUD windows, menu panels, follow, own view, local HUD, cull bounds and stats, the PC debug lines) goes
+  through gx_vtx (layout and index); the wide screen code names a vertex by layout and index together (VREF).
+  The Switch's vertex area: 16 zero bytes, then each layout's array at a 256-byte boundary, then the indices; a layout
+  that does not fit is cut and its draws dropped (as all draws were before when the one array did not fit).
+- Reused draw plans (runtime/src/gx_vdec.h, the decoders moved there from gx_render.c, unchanged in what they read).
+  A table of the 16 most recent plans, keyed by everything plan_init reads: VCD (0x50, 0x60), the draw's VAT A / B /
+  C, MATINDEX (0x30, 0x40) and the base and stride of each array the plan indexes. A hit skips plan_init,
+  fast_plan_init and the vertex format slot lookup. Decode helper jobs no longer copy a whole FastPlan each: each
+  plan is copied once into a pool between two syncs and the jobs point at that copy, which stays unchanged until
+  gx_decode_sync (written before the job's release publish, as before).
+- Split timers. GP thread: vertex decode is now per-draw setup (plan lookup or creation, format slot, queueing with
+  its stream copy), decoding on the GP thread (inline, and the jobs it runs itself in gx_decode_sync), waiting for
+  the helper, HUD placement (wide_place / wide_anchor); plans reused and made per frame. In the [slow] line (GP thread
+  section, in brackets after "vertex decode") and the [perf] "draw processing parts" line. Render thread: "vertex and
+  state copies" split into vertices, indices, XF chunk images, register blocks and chunk tables, each in ms and MB
+  per frame, plus "other setup" (texture preparation, binding) and the register blocks and chunk tables copied per
+  frame; in the [slow] line and a new "[deko3d]   recording copies per frame" line. The vertex format report
+  ([profile-slow], [profile-session]) ranks by decode plus setup time and gives per format decode ns per vertex,
+  setup us per draw and the layout. tools/read_log.py prints a "timing" section: the [slow] parts averaged (old and
+  new lines), the last parts and copies lines, the last vertex format report.
+
+Checks: new host test tools/tests/run_vdec_test.sh (24,204 checks): the five hot formats (VCD 00004400/00000002,
+00000A00/00000001, 00004400/00000000, 00001400/00000002 with VAT 50E17009 80000000 00000000, and 00002200/00000001
+with VAT 41216009), a full-layout format, every colour format direct and indexed, 4,000 random valid formats: the
+compact vertex expanded equals decode_planned bit for bit, the same stream bytes are read, nothing is written past a
+common vertex's 64 bytes; the plan table reuses a plan only when its registers match. It fails when the colour table
+or the common layout's size is broken on purpose. perf_diag_test 69 checks pass. Syntax and printf-format checks of
+gx_render.c, render_deko.c, platform_switch.c (aarch64, libnx and deko3d headers) and render_gl.c: no new warnings.
+SR_DECODECHECK=1 still compares bit for bit (the compact vertex expanded); SR_DECODE_HELPER=0 decodes inline.
+
+The next console run (same place, VR Spaceship) should show: the [slow] and [perf] lines with the vertex decode parts
+named; how many plans per frame are reused against made (if most are made, the table is too small or the arrays move
+per draw); vertices about 3.7 MB a frame instead of about 9 MB (58,000 x 64 bytes) and their copy time; the XF image
+and register block copies on their own. Whether the frame rate rises is not known yet: this build is mainly to see
+exactly where the time goes. Not checked here: the deko3d per-instance zero buffer (a draw of the common layout that
+reads texture coordinate 2 or above would show it), the Switch NRO build, and the PC build.
+
 ## 2026-11-30: Boss diagnostics, review fixes (test build, not yet run on the console)
 
 Independent review of 0cefada; changes:

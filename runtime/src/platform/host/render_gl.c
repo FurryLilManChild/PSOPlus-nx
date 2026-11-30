@@ -46,7 +46,7 @@ static int wx(int x) { return (int)((float)x * g_wide_k + 0.5f) * EFB_SCALE; }  
     X(PFNGLGENBUFFERSPROC, glGenBuffers) X(PFNGLBINDBUFFERPROC, glBindBuffer) X(PFNGLBUFFERDATAPROC, glBufferData) \
     X(PFNGLBUFFERSUBDATAPROC, glBufferSubData) X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange) \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
-    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) X(PFNGLVERTEXATTRIB4FPROC, glVertexAttrib4f) \
     X(PFNGLCREATESHADERPROC, glCreateShader) X(PFNGLSHADERSOURCEPROC, glShaderSource) X(PFNGLCOMPILESHADERPROC, glCompileShader) \
     X(PFNGLGETSHADERIVPROC, glGetShaderiv) X(PFNGLGETSHADERINFOLOGPROC, glGetShaderInfoLog) X(PFNGLCREATEPROGRAMPROC, glCreateProgram) \
     X(PFNGLATTACHSHADERPROC, glAttachShader) X(PFNGLBINDATTRIBLOCATIONPROC, glBindAttribLocation) X(PFNGLLINKPROGRAMPROC, glLinkProgram) \
@@ -92,7 +92,9 @@ static void pres_target(int w, int h) {
     }
     p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_pres_fbo);
 }
-static GLuint g_prog, g_vao, g_vbo, g_ubo, g_fbo, g_efb_color, g_efb_depth, g_copy_fbo;
+static GLuint g_prog, g_ubo, g_fbo, g_efb_color, g_efb_depth, g_copy_fbo;
+static GLuint g_vaos[GX_VLAYOUTS], g_vbos[GX_VLAYOUTS];  /* one vertex array object and buffer per vertex layout */
+static int g_vlayout;                                     /* the layout whose vertex array object is bound */
 static GLint g_ubo_align = 256;
 static GLuint* g_gltex;
 static uint32_t* g_gltex_gen;
@@ -255,19 +257,30 @@ static void gl_setup(void) {
     p_glGenBuffers(1, &g_xfm_buf);
     glGenTextures(1, &g_xfm_tex);
     glGetIntegerv(0x8A34 /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */, &g_ubo_align);
-    p_glGenVertexArrays(1, &g_vao);
-    p_glBindVertexArray(g_vao);
-    p_glGenBuffers(1, &g_vbo);
-    p_glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    const struct { int n; size_t off; } layout[10] = {
-        {4, offsetof(GxVertex, pos)}, {4, offsetof(GxVertex, nrm)}, {4, offsetof(GxVertex, col[0])},
-        {4, offsetof(GxVertex, col[1])}, {4, offsetof(GxVertex, tex[0])}, {4, offsetof(GxVertex, tex[2])},
-        {4, offsetof(GxVertex, tex[4])}, {4, offsetof(GxVertex, tex[6])}, {4, offsetof(GxVertex, tmtx[0])},
-        {4, offsetof(GxVertex, tmtx[4])}};
-    for (int i = 0; i < 10; i++) {
-        p_glEnableVertexAttribArray((GLuint)i);
-        p_glVertexAttribPointer((GLuint)i, layout[i].n, GL_FLOAT, GL_FALSE, sizeof(GxVertex), (void*)layout[i].off);
+    /* the vertex layouts (gx_render.h GxVertex): the shader's inputs are unchanged vec4s; colours read as normalized
+     * bytes (n / 255), texture matrix indices as unnormalized bytes (the whole number), the rest as floats. The common
+     * layout leaves a_tex23, a_tex45, a_tex67 (5-7) disabled: they read the default (0, 0, 0, 1), xy 0 as before. */
+    const struct { GLenum type; GLboolean norm; size_t off; } layout[10] = {
+        {GL_FLOAT, GL_FALSE, offsetof(GxVertex, pos)}, {GL_FLOAT, GL_FALSE, offsetof(GxVertex, nrm)},
+        {GL_UNSIGNED_BYTE, GL_TRUE, offsetof(GxVertex, col[0])}, {GL_UNSIGNED_BYTE, GL_TRUE, offsetof(GxVertex, col[1])},
+        {GL_FLOAT, GL_FALSE, offsetof(GxVertex, tex[0])}, {GL_FLOAT, GL_FALSE, offsetof(GxVertex, tex[2])},
+        {GL_FLOAT, GL_FALSE, offsetof(GxVertex, tex[4])}, {GL_FLOAT, GL_FALSE, offsetof(GxVertex, tex[6])},
+        {GL_UNSIGNED_BYTE, GL_FALSE, offsetof(GxVertex, tmtx[0])}, {GL_UNSIGNED_BYTE, GL_FALSE, offsetof(GxVertex, tmtx[4])}};
+    for (int l = GX_VLAYOUTS - 1; l >= 0; l--) {  /* the common one stays bound */
+        p_glGenVertexArrays(1, &g_vaos[l]);
+        p_glBindVertexArray(g_vaos[l]);
+        p_glGenBuffers(1, &g_vbos[l]);
+        p_glBindBuffer(GL_ARRAY_BUFFER, g_vbos[l]);
+        for (int i = 0; i < 10; i++) {
+            if (l == GX_VL_COMMON && i >= 5 && i <= 7) continue;
+            p_glEnableVertexAttribArray((GLuint)i);
+            p_glVertexAttribPointer((GLuint)i, 4, layout[i].type, layout[i].norm, (GLsizei)gx_vstride(l), (void*)layout[i].off);
+        }
     }
+    /* the common layout's missing texture coordinates 2-7: generic attribute values are context state, and their
+     * default (0, 0, 0, 1) would give TEX3/5/7 t = 1; all zero, as the decoder wrote them */
+    for (int i = 5; i <= 7; i++) p_glVertexAttrib4f((GLuint)i, 0.0f, 0.0f, 0.0f, 0.0f);
+    g_vlayout = GX_VL_COMMON;
     p_glGenBuffers(1, &g_ubo);
     p_glGenBuffers(1, &g_ubo_xt);
     p_glGenBuffers(1, &g_ibo);
@@ -753,7 +766,7 @@ static void post_process(void) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     /* back to the game's state (the caller applies the draw state) */
     p_glUseProgram(g_prog);
-    p_glBindVertexArray(g_vao);
+    p_glBindVertexArray(g_vaos[g_vlayout]);
 }
 
 /* ---- FSR 1 on the presented picture (PC only; setting sharpness, fsr1_gl.h) ----
@@ -828,7 +841,7 @@ static int fsr_present(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
     glViewport(dx, dy, dw, dh);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     p_glUseProgram(g_prog);
-    p_glBindVertexArray(g_vao);
+    p_glBindVertexArray(g_vaos[g_vlayout]);
     return 1;
 }
 
@@ -869,8 +882,8 @@ static void ip_frame_info(const GxFrame* f, IpInfo* in) {
         uint64_t pm = 0;
         for (uint32_t k = c->a; k < c->a + c->b && k < f->nidx; k++) {
             uint32_t vi = f->idx[k];
-            if (vi >= f->nverts) continue;
-            int m = (int)f->verts[vi].pos[3];
+            if (c->layout >= GX_VLAYOUTS || vi >= f->nvtx[c->layout]) continue;
+            int m = (int)gx_vtx(f, c->layout, vi)->pos[3];
             if (m >= 0 && m < 64) pm |= 1ull << m;
         }
         uint64_t h = 0xCBF29CE484222325ull;
@@ -1025,11 +1038,14 @@ static void execute(GxFrame* f) {
         if (loc == -2) loc = p_glGetUniformLocation(g_prog, "u_perpixel");
         p_glUniform1i(loc, g_settings.char_light);
     }
-    p_glBindVertexArray(g_vao);
-    p_glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ibo);  /* part of the VAO's state */
+    for (int l = GX_VLAYOUTS - 1; l >= 0; l--) {  /* the common layout's VAO stays bound (draws switch: g_vlayout) */
+        p_glBindVertexArray(g_vaos[l]);
+        p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ibo);  /* part of each VAO's state */
+        p_glBindBuffer(GL_ARRAY_BUFFER, g_vbos[l]);
+        if (f != g_up_frame) p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)f->nvtx[l] * gx_vstride(l), f->vtx[l], GL_STREAM_DRAW);
+    }
+    g_vlayout = GX_VL_COMMON;
     if (f != g_up_frame) {
-        p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)f->nverts * sizeof(GxVertex), f->verts, GL_STREAM_DRAW);
         p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)f->nidx * 4, f->idx, GL_STREAM_DRAW);
         g_up_frame = f;
     }
@@ -1204,7 +1220,7 @@ static void execute(GxFrame* f) {
                     rt_log("[gxdbg]   texgen %08X %08X %08X %08X | post %08X %08X | dualtex %u", cur->xfr[0x40], cur->xfr[0x41],
                            cur->xfr[0x42], cur->xfr[0x43], cur->xfr[0x50], cur->xfr[0x51], cur->xfr[0x12] & 1);
                     for (uint32_t vi = 0; vi < 3 && vi < c->b; vi++) {
-                        const GxVertex* vx = &f->verts[f->idx[c->a + vi]];
+                        const GxVertex* vx = gx_vtx(f, c->layout, f->idx[c->a + vi]);
                         /* texcoord 1 as the vertex shader computes it (regular texgen only) */
                         uint32_t info1 = cur->xfr[0x41];
                         if (((info1 >> 4) & 7) == 0) {
@@ -1212,7 +1228,8 @@ static void execute(GxFrame* f) {
                             float s[4] = {0, 0, 1, 1};
                             if (src == 0) memcpy(s, vx->pos, 12);
                             else if (src <= 4) memcpy(s, vx->nrm, 12);
-                            else { s[0] = vx->tex[src - 5][0]; s[1] = vx->tex[src - 5][1]; }
+                            else if (src - 5 < 2 || c->layout == GX_VL_FULL) { s[0] = vx->tex[src - 5][0]; s[1] = vx->tex[src - 5][1]; }
+                            else s[0] = s[1] = 0.0f;  /* the common layout holds texture coordinates 0 and 1 only (0 here) */
                             s[3] = 1.0f;
                             if (!((info1 >> 2) & 1)) s[2] = 1.0f;
                             float tm[12];
@@ -1225,7 +1242,7 @@ static void execute(GxFrame* f) {
                             float o[3];
                             for (int r = 0; r < 3; r++) o[r] = tm[r * 4] * s[0] + tm[r * 4 + 1] * s[1] + tm[r * 4 + 2] * s[2] + tm[r * 4 + 3] * s[3];
                             rt_log("[gxdbg]   v%u tc1: src %u in %g %g %g | tmtx %g rows %g %g %g %g / %g %g %g %g / %g %g %g %g | out %g %g %g",
-                                   vi, src, s[0], s[1], s[2], vx->tmtx[1], tm[0], tm[1], tm[2], tm[3], tm[4], tm[5], tm[6], tm[7],
+                                   vi, src, s[0], s[1], s[2], (double)vx->tmtx[1], tm[0], tm[1], tm[2], tm[3], tm[4], tm[5], tm[6], tm[7],
                                    tm[8], tm[9], tm[10], tm[11], o[0], o[1], o[2]);
                             if (cur->xfr[0x12] & 1) {
                                 uint32_t post = cur->xfr[0x51];
@@ -1271,8 +1288,8 @@ static void execute(GxFrame* f) {
                         rt_log("[gxdbg]   v%u: idx %d view pos %g %g %g | view normal %g %g %g | light vec %g %g %g | diffuse %g"
                                " | col0 %.3f %.3f %.3f %.3f | tex0 %g %g tmtx %g | mode0 %06X", vi,
                                idx, pv[0], pv[1], pv[2], nv[0], nv[1], nv[2], l[0], l[1], l[2],
-                               (l[0] * nv[0] + l[1] * nv[1] + l[2] * nv[2]) / (ll * nl + 1e-9f), vx->col[0][0], vx->col[0][1],
-                               vx->col[0][2], vx->col[0][3], vx->tex[0][0], vx->tex[0][1], vx->tmtx[0], cur->bp[0x80]);
+                               (l[0] * nv[0] + l[1] * nv[1] + l[2] * nv[2]) / (ll * nl + 1e-9f), vx->col[0][0] / 255.0, vx->col[0][1] / 255.0,
+                               vx->col[0][2] / 255.0, vx->col[0][3] / 255.0, vx->tex[0][0], vx->tex[0][1], (double)vx->tmtx[0], cur->bp[0x80]);
                     }
                     rt_log("[gxdbg]   tev regs E0-E7 %06X %06X %06X %06X %06X %06X %06X %06X | konst %06X %06X | alpha test %06X",
                            cur->bp[0xE0], cur->bp[0xE1], cur->bp[0xE2], cur->bp[0xE3], cur->bp[0xE4], cur->bp[0xE5],
@@ -1281,6 +1298,10 @@ static void execute(GxFrame* f) {
                            cur->bp[0xEE], cur->bp[0xEF], cur->bp[0xF0], cur->bp[0xF1], cur->bp[0xF2], cur->bp[0xE8],
                            f32(cur->xfr[0x24]), f32(cur->xfr[0x25]), f32(cur->xfr[0x1C]), f32(cur->xfr[0x1F]));
                 }
+            }
+            if (c->layout != g_vlayout && c->layout < GX_VLAYOUTS) {
+                g_vlayout = c->layout;
+                p_glBindVertexArray(g_vaos[g_vlayout]);
             }
             bind_textures(c, cur);
             glDrawElements(c->prim == GXP_TRIANGLES ? GL_TRIANGLES : c->prim == GXP_LINES ? GL_LINES : GL_POINTS,

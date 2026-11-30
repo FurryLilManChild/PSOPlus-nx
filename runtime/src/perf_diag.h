@@ -35,6 +35,10 @@ typedef struct PerfTotals {
     uint64_t gp_wait;            /* all waits for the render thread (a free frame, the submission) */
     uint64_t gp_dec, gp_dec_wait, gp_state, gp_tex;  /* parts of draw processing */
     uint64_t gp_helper;          /* vertex decode on the helper thread */
+    /* of gp_dec (ticks): per-draw setup (plan lookup or creation, format slot, queueing), decoding on the GP thread
+     * (inline, and jobs it ran itself), HUD placement (wide_place / wide_anchor); the rest of gp_dec is gp_dec_wait */
+    uint64_t gp_vsetup, gp_vdec, gp_hud;
+    uint64_t plan_hits, plan_misses;  /* the recent plans table (gx_vdec.h) */
     uint64_t draws, verts;
     uint64_t efb_copies, efb_copy_z, ind_draws, ztex_draws;
     uint64_t tex_decodes, tex_decode_bytes;  /* gx_texture.c: textures decoded (new or changed) */
@@ -45,6 +49,9 @@ typedef struct PerfTotals {
     uint64_t rt_setup_ns, rt_list_ns, rt_upload_ns, rt_overlay_ns;  /* parts of the recording: copies of vertices and
                                                                       * states, the draw list (texture uploads inside it,
                                                                       * counted on their own too), the overlay */
+    /* of rt_setup_ns: the copies into the frame's GPU memory, time (ns) and bytes, RTC_*; and the counts copied */
+    uint64_t rt_copy_ns[4], rt_copy_bytes[4];
+    uint64_t rt_unis, rt_xtabs;  /* register blocks, chunk tables */
     uint64_t gpu_frames, gpu_ns;
     uint64_t gpu_part_ns[4];     /* GPU_PART_*: scene, EFB copies, picture options, upscale / present */
     uint64_t gpu_split_frames;   /* frames with the split measured */
@@ -52,6 +59,9 @@ typedef struct PerfTotals {
     uint64_t tex_uploads, tex_upload_bytes;
 } PerfTotals;
 enum { GPU_PART_SCENE, GPU_PART_COPY, GPU_PART_PICTURE, GPU_PART_PRESENT, GPU_PARTS };
+/* the render thread's copies (PerfTotals.rt_copy_*): vertices, indices, XF memory chunk images, register blocks
+ * and chunk tables (uniform blocks) */
+enum { RTC_VTX, RTC_IDX, RTC_XFI, RTC_UBO, RTC_PARTS };
 void pace_perf_totals(PerfTotals* t);    /* frame_pacing.c */
 void gx_perf_totals(PerfTotals* t);      /* gx_render.c */
 void render_perf_totals(PerfTotals* t);  /* the render backend (Switch: render_deko.c) */
@@ -60,12 +70,17 @@ void render_perf_totals(PerfTotals* t);  /* the render backend (Switch: render_d
 #define VFMT_SLOTS 256
 typedef struct VtxFmtTotals {
     uint32_t vcd_lo, vcd_hi, vat_a, vat_b, vat_c, size;  /* size: bytes per vertex in the stream */
+    uint32_t layout;                                      /* the decoded vertex's layout (gx_render.h GX_VL_*) */
     uint64_t verts, draws, ticks;                         /* ticks: decode time, the GP thread and the helper */
+    uint64_t setup_ticks;                                 /* per-draw setup on the GP thread (plan, queueing) */
 } VtxFmtTotals;
 /* a copy of the table (any thread); returns the formats filled (the last slot holds every format past the table) */
 unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max);
 /* "pos f32x3 i16, nrm -, c0 d rgba8, tex0 i16 s16x2, ..." */
 void vtxfmt_describe(const VtxFmtTotals* f, char* out, size_t n);
+/* one format's line in the vertex format report, after its share: "1.2 ms (decode 0.9, setup 0.3), 900 vertices in 100
+ * draws, decode 1000 ns/vertex, setup 3.00 us/draw, common layout" (ticks: 40.5 MHz) */
+void vtxfmt_timing(uint64_t dec_ticks, uint64_t setup_ticks, uint64_t verts, uint64_t draws, uint32_t layout, char* out, size_t n);
 
 /* the game's area type (pso-decomp floor_area) -> name and episode ("" when unknown) */
 const char* pso_area_name(uint32_t area);

@@ -42,14 +42,27 @@ extern "C" {
 enum { GX_ANCHOR_MIDDLE, GX_ANCHOR_LEFT, GX_ANCHOR_RIGHT, GX_ANCHOR_STRETCH };
 #define GX_ANCHOR_FOLLOW 16.0f
 
-/* one decoded vertex: raw attributes as floats (the XF stage runs in the vertex shader) */
+/* one decoded vertex (the XF stage runs in the vertex shader). The shader reads every attribute as vec4 of
+ * floats with the same values as before the compact storage: the colours are the 0..255 channel values read as
+ * unorm8 (n / 255, what the decoder's tables gave), the texture matrix indices bytes read as uscaled (the same
+ * whole number as a float). Two layouts, each draw in one (GxCmd.layout), in arrays of their own (GxFrame.vtx):
+ *   common (64 bytes): pos, nrm, col, tmtx, tex[0] and tex[1]; the shader's a_tex23, a_tex45, a_tex67 read 0
+ *   full  (112 bytes): everything, for draws with any of texture coordinates 2..7 in their vertex format
+ * The common layout is the first 64 bytes of the full one, so the fields up to tex[1] are at the same offsets
+ * in both and a GxVertex pointer into either array can read them (gx_vtx); tex[2..7] only in the full one. */
 typedef struct GxVertex {
-    float pos[4];      /* xyz, w = position/normal matrix index (row address / 4... see gx_render.c) */
-    float nrm[4];      /* xyz, w unused */
-    float col[2][4];   /* color0, color1 (RGBA 0..1); white when the vertex has none */
-    float tex[8][2];   /* texture coordinates 0..7 */
-    float tmtx[8];     /* texture matrix index per coordinate */
+    float pos[4];        /*  0: xyz, w = position/normal matrix index (row address / 4... see gx_render.c) */
+    float nrm[4];        /* 16: xyz, w = the wide screen anchor code (GX_ANCHOR_*, gx.vert) */
+    uint8_t col[2][4];   /* 32: color0, color1 (RGBA 0..255); white when the vertex has none */
+    uint8_t tmtx[8];     /* 40: texture matrix index per coordinate */
+    float tex[8][2];     /* 48: texture coordinates 0..7 (the common layout ends after tex[1]) */
 } GxVertex;
+enum { GX_VL_COMMON, GX_VL_FULL, GX_VLAYOUTS };
+#define GX_VSTRIDE_COMMON 64u
+#define GX_VSTRIDE_FULL 112u
+static inline uint32_t gx_vstride(int layout) { return layout == GX_VL_FULL ? GX_VSTRIDE_FULL : GX_VSTRIDE_COMMON; }
+/* the layout a vertex format needs: full when any of texture coordinates 2..7 is present (VCD high word) */
+static inline int gx_vlayout_for(uint32_t vcd_hi) { return (vcd_hi >> 4) & 0xFFF ? GX_VL_FULL : GX_VL_COMMON; }
 
 /* XF memory 0x000-0x67F (matrices, lights) as chunks of 64 words: each frame keeps a pool of chunk
  * copies (GxFrame.xchunks); a state names the pool entry of each chunk (GxUniforms.xtab), so a state
@@ -80,7 +93,8 @@ enum { GXP_TRIANGLES, GXP_LINES, GXP_POINTS };
 typedef struct GxCmd {
     uint8_t type;
     uint8_t prim;             /* GXC_DRAW: GXP_* */
-    uint16_t pad;
+    uint8_t layout;           /* GXC_DRAW: GX_VL_*, the vertex array its indices refer to */
+    uint8_t pad;
     uint32_t a, b;            /* DRAW: first index, index count. STATE: uniforms index, chunk table index */
     int32_t tex[8];           /* DRAW: texture ids per texmap (-1: none) */
     uint32_t copy[12];        /* COPY: see gx_render.c efb_copy */
@@ -97,7 +111,8 @@ typedef struct GxTexture {
 
 typedef struct GxFrame {
     GxCmd* cmds; uint32_t ncmds, cap_cmds;
-    GxVertex* verts; uint32_t nverts, cap_verts;     /* each decoded vertex once */
+    uint8_t* vtx[GX_VLAYOUTS];                       /* each decoded vertex once, per layout (gx_vstride bytes each) */
+    uint32_t nvtx[GX_VLAYOUTS], cap_vtx[GX_VLAYOUTS];
     uint32_t* idx; uint32_t nidx, cap_idx;           /* triangle/line/point lists (quads, strips, fans expanded) */
     GxUniforms* unis; uint32_t nunis, cap_unis;
     uint32_t* xchunks; uint32_t nxchunks, cap_xchunks;  /* XF memory chunk copies (GX_XFM_CHUNK words) */
@@ -106,6 +121,11 @@ typedef struct GxFrame {
     float wide_k;                                  /* EFB width factor of this frame (settings_wide_k) */
     int in_race;                                   /* the game is in a race (PC bloom: races only) */
 } GxFrame;
+
+/* vertex i of a layout's array (only the fields up to tex[1] for the common layout) */
+static inline GxVertex* gx_vtx(const GxFrame* f, int layout, uint32_t i) {
+    return (GxVertex*)(f->vtx[layout] + (size_t)i * gx_vstride(layout));
+}
 
 /* backend (render_gl.c / render_deko.c) */
 extern volatile int g_render_counts_fps;      /* the backend shows the presented rate (PC in-between pictures) */
