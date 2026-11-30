@@ -26,6 +26,7 @@ typedef struct PerfTotals {
     uint64_t work_ns;            /* game work between flips, idle waits left out (as the [pace] line) */
     uint64_t idle_ticks;         /* sched.c: the guest CPU idle, no ready thread */
     uint32_t area, floor;        /* the game's current area type and floor number (game_addrs.h) */
+    uint64_t ring_wait;          /* gx_fifo.c: game thread blocked waiting for room in the GP ring (ticks; inside work_ns) */
     /* gx_render.c / gx_fifo.c (GP thread and its decode helper) */
     uint64_t gp_frames;          /* frames the GP thread finished (XFB copies) */
     uint64_t gp_busy;            /* GP thread busy (ticks; its waits for the render thread left out) */
@@ -41,6 +42,9 @@ typedef struct PerfTotals {
     /* the render backend (render thread, GPU timestamps) */
     uint64_t shown;              /* game frames presented on screen (the menu's pause frames not counted) */
     uint64_t rt_frames, rt_busy_ns, rt_gpu_wait_ns;
+    uint64_t rt_setup_ns, rt_list_ns, rt_upload_ns, rt_overlay_ns;  /* parts of the recording: copies of vertices and
+                                                                      * states, the draw list (texture uploads inside it,
+                                                                      * counted on their own too), the overlay */
     uint64_t gpu_frames, gpu_ns;
     uint64_t gpu_part_ns[4];     /* GPU_PART_*: scene, EFB copies, picture options, upscale / present */
     uint64_t gpu_split_frames;   /* frames with the split measured */
@@ -91,6 +95,17 @@ typedef struct LineCap {
     unsigned cap, written, suppressed;
 } LineCap;
 int line_cap_take(LineCap* c);  /* 1: write it */
+
+/* ---- the [slow] lines: every one up to `full`, then every `every`th slow second (recovery lines only after a
+ * written slow line), never more than `hard` ---- */
+typedef struct SlowLineCap {
+    unsigned full, every, hard;
+    unsigned written, suppressed, slow_seen_after;
+    int last_slow_written;  /* the last slow second's line was written */
+    int thinning_noted;     /* 1 once the caller was told the thinning began */
+} SlowLineCap;
+/* kind: SEC_SLOW or SEC_RECOVERY. 1: write the line; *note_thinning set once, at the first line held back */
+int slow_line_take(SlowLineCap* c, int kind, int* note_thinning);
 
 /* ---- numbered log sets ---- */
 /* "psoplus-NNN.log" or "psoplus-NNN.err.log" (NNN decimal, at least one digit) -> 1 and *num */

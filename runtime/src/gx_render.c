@@ -2288,6 +2288,8 @@ void gx_perf_totals(PerfTotals* t) {
     t->gp_state = LD(g_state_all);
     t->gp_tex = LD(g_tex_total);
     t->gp_helper = atomic_load_explicit(&g_dj_helper_all, memory_order_relaxed);
+    uint64_t gx_ring_wait_total(void);
+    t->ring_wait = gx_ring_wait_total();
     t->draws = LD(g_draws_all);
     t->verts = LD(g_verts_total);
     t->efb_copies = LD(g_copies_all);

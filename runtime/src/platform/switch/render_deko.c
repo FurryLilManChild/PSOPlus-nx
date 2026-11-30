@@ -200,6 +200,7 @@ static float g_s_sum;
 static volatile double g_gpu_ms_avg = -1.0;  /* smoothed, for frame_pacing.c */
 
 /* running totals for the slow-second lines (platform_switch.c reads them once a second; render thread writes) */
+static uint64_t g_tot_setup_ns, g_tot_list_ns, g_tot_upload_ns, g_tot_overlay_ns;  /* parts of execute() */
 static uint64_t g_tot_shown, g_tot_frames, g_tot_busy_ns, g_tot_gpu_wait_ns, g_tot_gpu_frames, g_tot_gpu_ns,
     g_tot_prims, g_tot_frag, g_tot_uploads, g_tot_upload_bytes, g_tot_split_frames, g_tot_part_ns[GPU_PARTS];
 
@@ -271,6 +272,10 @@ void render_perf_totals(PerfTotals* t) {
     t->rt_frames = LD(g_tot_frames);
     t->rt_busy_ns = LD(g_tot_busy_ns);
     t->rt_gpu_wait_ns = LD(g_tot_gpu_wait_ns);
+    t->rt_setup_ns = LD(g_tot_setup_ns);
+    t->rt_list_ns = LD(g_tot_list_ns);
+    t->rt_upload_ns = LD(g_tot_upload_ns);
+    t->rt_overlay_ns = LD(g_tot_overlay_ns);
     t->gpu_frames = LD(g_tot_gpu_frames);
     t->gpu_ns = LD(g_tot_gpu_ns);
     for (int k = 0; k < GPU_PARTS; k++) t->gpu_part_ns[k] = LD(g_tot_part_ns[k]);
@@ -405,6 +410,7 @@ static int tex_prepare(int id) {
     if (!gt->is_copy && t->gen != gt->gen) {
         uint32_t bytes = gt->width * gt->height * 4;
         if (g_stage_off + bytes > SLOT_STAGE) return (int)t->slot;  /* staging full this frame: upload next */
+        uint64_t up0 = armGetSystemTick();
         uint8_t* base = (uint8_t*)dkMemBlockGetCpuAddr(g_slots[g_slot]) + SLOT_CMD + SLOT_VTX + SLOT_UBO;
         memcpy(base + g_stage_off, gt->rgba, bytes);
         DkCopyBuf src = {dkMemBlockGetGpuAddr(g_slots[g_slot]) + SLOT_CMD + SLOT_VTX + SLOT_UBO + g_stage_off, 0, 0};
@@ -417,6 +423,7 @@ static int tex_prepare(int id) {
         g_last_upload += bytes;
         g_tot_uploads++;
         g_tot_upload_bytes += bytes;
+        g_tot_upload_ns += armTicksToNs(armGetSystemTick() - up0);
         t->gen = gt->gen;
     }
     return (int)t->slot;
@@ -1337,6 +1344,7 @@ static void execute(GxFrame* f) {
     g_last_upload = 0;
     g_last_gpu = 0;
     slot_reclaim(g_slot);
+    uint64_t t_setup = armGetSystemTick();  /* recording starts: the wait for the GPU is behind */
     /* this slot's previous frame is done: its GPU time, for the log */
     /* report k: start at [k * 4], end at [k * 4 + 2] (u64 value, u64 timestamp each) */
     volatile uint64_t* ts = (volatile uint64_t*)dkMemBlockGetCpuAddr(g_ts) + g_slot * 16;
@@ -1520,6 +1528,8 @@ static void execute(GxFrame* f) {
             }
         }
     }
+    uint64_t t_list = armGetSystemTick();
+    g_tot_setup_ns += armTicksToNs(t_list - t_setup);
     for (uint32_t i = 0; i < f->ncmds; i++) {
         if (ipost < npost && i > post_at[ipost]) {
             ipost++;
@@ -1602,11 +1612,14 @@ static void execute(GxFrame* f) {
         default: break;
         }
     }
+    uint64_t t_ov = armGetSystemTick();
+    g_tot_list_ns += armTicksToNs(t_ov - t_list);
     if (g_fb_slot >= 0) {
         gs_mark(GPU_PART_PRESENT);
         if (rt_pause_bits() & RT_PAUSE_MENU) pause_capture();  /* the picture without the menu, for pause frames */
         g_menu_shot |= overlay_take_screenshot_request();
         draw_overlay(cpu, gpu);
+        g_tot_overlay_ns += armTicksToNs(armGetSystemTick() - t_ov);
         /* screenshots show what the screen shows (the menu's own "Save screenshot" closes it first) */
         DkImageView fv;
         dkImageViewDefaults(&fv, &g_fb[g_fb_slot]);

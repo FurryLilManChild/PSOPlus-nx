@@ -1,5 +1,25 @@
 # Progress log (newest first)
 
+## 2026-11-30: Boss diagnostics, review fixes (test build, not yet run on the console)
+
+Independent review of 0cefada; changes:
+- The [slow] verdict compares the parallel stages without their waits: game thread work less its waits for room
+  in the GP ring (gx_fifo.c ring_push, now timed and shown as "of it waiting for the GP ring"), GP thread busy,
+  render thread recording (execute() less its fence wait for the GPU) and GPU time; worded "largest of the parallel
+  per-frame times". Before, the render figure held its GPU wait, so a GPU-bound second read "render thread".
+- Render thread recording split in the [slow] line: vertex and state copies, draw list (of it texture uploads),
+  overlay and present, other.
+- The profiler thread runs one priority step above the GP thread on core 2 (equal priorities are not time-sliced,
+  so a busy GP thread delayed its samples); the samples actually taken are in each [slow] line and each profile
+  report (per second of the 1000 asked for).
+- [slow] lines: all of the first 300, then every 5th slow second (one notice line), 2000 at most; a recovery line
+  only after a written slow line (perf_diag.c slow_line_take).
+- A skipped second (paused, unfocused) no longer loses the "second after a slow one" line.
+- log.c: each psoplus.log copy line is written under flockfile.
+Checks: Switch NRO links, no new warnings; host tests pass (perf_diag_test now 67 checks, with the line thinning and
+the recovery across skipped seconds). run_rvz_decode_test.sh cannot compile in this cloud host (no zstd.h), as
+before these changes.
+
 ## 2026-11-30: Boss slowdown diagnostics and the menu's offline pause (test build, not yet run on the console)
 
 A player reported heavy slowdown in the Episode II boss fights (Barba Ray, Gol Dragon, Gal Gryphon, Olga Flow).
@@ -16,7 +36,7 @@ Diagnostics (runtime/src/perf_diag.c/.h for the pure parts, platform_switch.c fo
   EFB copies, picture options, upscale / present; per frame draws, vertices, primitives, fragment shader runs, EFB
   copies (from depth), indirect-texture and Z-texture draws; this second's texture uploads, textures decoded and
   disc KB; the clocks read back, docked / handheld, internal resolution, 4:3 / 16:9; floor and area; the largest
-  of the four per-frame times. At most 900 lines; seconds paused, out of focus or before the first frame are not
+  of the parallel per-frame times (see the review fixes above). At most 900 lines (since changed); seconds paused, out of focus or before the first frame are not
   measured. `[slow] stretch N begins / ended` mark stretches (one ends after 3 seconds in a row not slow).
 - Areas: `[area] floor F, area type 0xNN <name> (<episode>)` whenever they change (at most 400). current_floor_index
   0x805D5FC0 and current_floor_area_type 0x805D5FC4 (pso-decomp TScene.cpp; set_current_floor_area 0x80203470 and

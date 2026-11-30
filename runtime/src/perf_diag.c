@@ -45,7 +45,7 @@ int slow_second(SlowState* s, unsigned shown, uint64_t elapsed_ns, int skip, dou
         s->normal_run = 0;
         *events |= EV_STRETCH_END;
     }
-    s->prev_slow = kind == SEC_SLOW;
+    if (kind != SEC_SKIP) s->prev_slow = kind == SEC_SLOW;  /* kept across a skipped second */
     return kind;
 }
 
@@ -56,6 +56,25 @@ int line_cap_take(LineCap* c) {
     }
     c->suppressed++;
     return 0;
+}
+
+int slow_line_take(SlowLineCap* c, int kind, int* note_thinning) {
+    *note_thinning = 0;
+    int take;
+    if (c->written >= c->hard) take = 0;
+    else if (kind == SEC_RECOVERY) take = c->last_slow_written;
+    else if (c->written < c->full) take = 1;
+    else take = ++c->slow_seen_after % c->every == 0;
+    if (kind == SEC_SLOW) c->last_slow_written = take;
+    if (take) c->written++;
+    else {
+        c->suppressed++;
+        if (!c->thinning_noted && c->written >= c->full) {
+            c->thinning_noted = 1;
+            *note_thinning = 1;
+        }
+    }
+    return take;
 }
 
 int logset_parse_name(const char* name, unsigned* num) {

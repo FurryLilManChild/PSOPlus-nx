@@ -587,10 +587,15 @@ size_t gx_gp_backlog(void) {
 #define KICK_BYTES 32768u
 static size_t g_kicked_at;  /* ring head at the last wake check (game thread only) */
 static void ring_kick(void);
+/* game thread: time blocked in ring_push waiting for ring space (the GP a whole ring behind), never reset; the
+ * slow-second lines take it out of the game thread's work */
+static _Atomic uint64_t g_ring_wait_all;
+uint64_t gx_ring_wait_total(void) { return atomic_load_explicit(&g_ring_wait_all, memory_order_relaxed); }
 static void ring_push(const uint8_t* b, size_t n) {
     size_t head = atomic_load_explicit(&g_ring_head, memory_order_relaxed);
     /* the GP thread's position is read only when the ring looks full from the last look */
     if (head + n - g_tail_seen > RING_SIZE) g_tail_seen = atomic_load_explicit(&g_ring_tail, memory_order_acquire);
+    uint64_t wait_t0 = head + n - g_tail_seen > RING_SIZE ? rt_ticks() : 0;
     while (head + n - g_tail_seen > RING_SIZE) {
         /* full: the GP is a whole ring behind; wait for it */
         mtx_lock(&g_gp_lock);
@@ -605,6 +610,7 @@ static void ring_push(const uint8_t* b, size_t n) {
         mtx_unlock(&g_gp_lock);
         g_tail_seen = atomic_load_explicit(&g_ring_tail, memory_order_acquire);
     }
+    if (wait_t0) atomic_fetch_add_explicit(&g_ring_wait_all, rt_ticks() - wait_t0, memory_order_relaxed);
     size_t off = head & (RING_SIZE - 1), first = n < RING_SIZE - off ? n : RING_SIZE - off;
     memcpy(g_ring + off, b, first);
     memcpy(g_ring, b + first, n - first);

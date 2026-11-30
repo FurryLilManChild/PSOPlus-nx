@@ -33,8 +33,10 @@ void rt_log(const char* fmt, ...) {
         va_copy(ap2, ap);
         vsnprintf(buf, sizeof buf, fmt, ap2);  /* the copy holds up to 2047 characters of a line */
         va_end(ap2);
+        flockfile(g_log_mirror);  /* text and newline as one: lines from other threads cannot land between */
         fputs(buf, g_log_mirror);
         fputc('\n', g_log_mirror);
+        funlockfile(g_log_mirror);
     }
 #ifdef __ANDROID__
     {   /* also to logcat (tag "psoplus"): adb logcat follows the game live */

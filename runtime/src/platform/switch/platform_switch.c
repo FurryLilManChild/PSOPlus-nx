@@ -829,7 +829,7 @@ void mem_init(void) {
 }
 
 /* ---- the game-thread profiler and the slow-second reports (always on) ----
- * A thread on core 2 reads g_ppc_cur_fn, the guest function entered last on the game core (or a PROF_* tag for
+ * A thread on core 2 (one priority step above the GP thread there) reads g_ppc_cur_fn, the guest function entered last on the game core (or a PROF_* tag for
  * runtime work), and g_ppc_cur_lr, its return address, every millisecond. A sample is charged to the last
  * function entered, so a caller's own code after a call returns counts for the callee: the return address
  * shown with each function names the caller whose code that may be (the desktop build samples real
@@ -838,7 +838,8 @@ void mem_init(void) {
  * Once a second the same thread reads the running totals (perf_diag.h PerfTotals) and classifies the second by
  * the frames shown on screen (perf_diag.c slow_second): under 28 is slow. The second's samples go to the slow
  * or the normal tables. Logged:
- *   [slow]          one line per slow second and for the second after it: the whole breakdown (at most 900)
+ *   [slow]          one line per slow second and for the second after it: the whole breakdown (all of the first
+ *                   300, then every 5th slow second, 2000 at most; perf_diag.c slow_line_take)
  *   [slow] stretch  when a stretch of slow seconds begins and ends (3 seconds in a row not slow)
  *   [profile-slow]  top 25 functions of the slow samples, at each stretch's end and every 10 s while there are
  *                   any; the top 5 vertex formats by decode time in those seconds
@@ -908,7 +909,10 @@ static ProfEntry g_ps_sec_e[PS_SEC], g_ps_win_e[PS_BIG], g_ps_ses_e[PS_BIG], g_p
 static ProfTable g_ps_sec, g_ps_win, g_ps_ses, g_ps_norm;
 static Mutex g_ps_lock;
 static SlowState g_slow;
-static LineCap g_slow_cap = {900, 0, 0}, g_prof_cap = {150, 0, 0};
+/* [slow] lines: every one for the first 300, then every 5th slow second (a long fight stays covered), 2000 at most */
+static SlowLineCap g_slow_cap = {300, 5, 2000, 0, 0, 0, 0, 0};
+static LineCap g_prof_cap = {150, 0, 0};
+static unsigned g_win_secs, g_ses_secs, g_norm_secs;  /* seconds whose samples are in each table */
 static PerfTotals g_pt_prev;
 static uint64_t g_pt_prev_ns, g_ps_t0_ns;
 static unsigned g_ps_pause_gen;
@@ -925,14 +929,14 @@ static const char* prof_tag(uint32_t fn) {
          : fn == PROF_SWITCH ? "(thread switch)" : fn == PROF_RESUMED ? "(resumed thread)" : NULL;
 }
 
-static void prof_top_log(const char* tag, const char* what, const ProfTable* t, unsigned k) {
+static void prof_top_log(const char* tag, const char* what, const ProfTable* t, unsigned k, unsigned secs) {
     if (!t->total) return;
     static ProfTop top[32];
     if (k > 32) k = 32;
     unsigned n = prof_table_top(t, top, k, g_ps_scratch);
-    rt_log("[%s] %s: %llu samples (1 ms each); top %u by last function entered, with its busiest return address "
-           "(the caller; its code after the call is charged to the function) and that address's share:", tag, what,
-           (unsigned long long)t->total, n);
+    rt_log("[%s] %s: %llu samples over %u s (%.0f a second of the 1000 asked for); top %u by last function entered, "
+           "with its busiest return address (the caller; its code after the call is charged to the function) and that "
+           "address's share:", tag, what, (unsigned long long)t->total, secs, secs ? (double)t->total / secs : 0.0, n);
     for (unsigned i = 0; i < n; i++) {
         const char* pt = prof_tag(top[i].fn);
         double pc = 100.0 * top[i].count / (double)t->total, share = top[i].count ? 100.0 * top[i].lr_count / top[i].count : 0;
@@ -969,26 +973,27 @@ static void vf_top_log(const char* tag, const char* what, const __typeof__(g_vf_
 static void slow_window_report(const char* what) {
     if (!g_ps_win.total) return;
     if (line_cap_take(&g_prof_cap)) {
-        prof_top_log("profile-slow", what, &g_ps_win, 25);
+        prof_top_log("profile-slow", what, &g_ps_win, 25, g_win_secs);
         vf_top_log("profile-slow", what, g_vf_win);
     }
     prof_table_clear(&g_ps_win);
     memset(g_vf_win, 0, sizeof g_vf_win);
+    g_win_secs = 0;
 }
 
 static void session_report(const char* when, int full) {
     rt_log("[profile-session] %s: %llu slow seconds in %u stretches, %llu normal, %llu not measured (paused, HOME, sleep, "
-           "before the first frame); slow lines written %u, not written %u (cap); profile reports not written %u; "
+           "before the first frame); slow lines written %u, not written %u (after 300, every 5th slow second; 2000 at most); profile reports not written %u; "
            "sampler thread CPU %.1f ms in all",
            when, g_slow.slow_total, g_slow.stretch_no, g_slow.normal_total, g_slow.skip_total, g_slow_cap.written,
            g_slow_cap.suppressed, g_prof_cap.suppressed, g_sampler_cpu_ns / 1e6);
     static uint64_t reported;  /* slow samples at the last full list: unchanged, the list is not repeated */
     if (full > 1 || g_ps_ses.total != reported) {
         reported = g_ps_ses.total;
-        prof_top_log("profile-session", "slow seconds, whole session", &g_ps_ses, 25);
+        prof_top_log("profile-session", "slow seconds, whole session", &g_ps_ses, 25, g_ses_secs);
         vf_top_log("profile-session", "slow seconds, whole session", g_vf_ses);
     }
-    if (full) prof_top_log("profile-session", "normal seconds, whole session (for comparison)", &g_ps_norm, 15);
+    if (full) prof_top_log("profile-session", "normal seconds, whole session (for comparison)", &g_ps_norm, 15, g_norm_secs);
 }
 
 static void perf_exit_report(void) {
@@ -1010,7 +1015,7 @@ static PerfTotals perf_read(void) {
 }
 
 /* the one-line breakdown of a slow second (or the one after it) */
-static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed_ns, double now_s, int kind) {
+static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed_ns, double now_s, int kind, uint64_t samples) {
     const double tk = 1.0 / 40500.0;  /* ticks -> ms */
     double fps = slow_fps((unsigned)(b->shown - a->shown), elapsed_ns);
     double flips = (double)(b->flips - a->flips), gpf = (double)(b->gp_frames - a->gp_frames);
@@ -1018,6 +1023,8 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     double spf = (double)(b->gpu_split_frames - a->gpu_split_frames);
     double fl = flips > 0 ? flips : 1, gp = gpf > 0 ? gpf : 1, rt = rtf > 0 ? rtf : 1, gu = gpuf > 0 ? gpuf : 1, sp = spf > 0 ? spf : 1;
     double work = (b->work_ns - a->work_ns) / 1e6 / fl, idle = (b->idle_ticks - a->idle_ticks) * tk / fl;
+    double ring = (b->ring_wait - a->ring_wait) * tk / fl;  /* inside work: blocked on a full GP ring */
+    double own = work > ring ? work - ring : 0;
     double busy = (b->gp_busy - a->gp_busy) * tk / gp;
     double draw = (b->gp_draw - a->gp_draw) * tk / gp, take = (b->gp_take_wait - a->gp_take_wait) * tk / gp;
     double drawx = draw > take ? draw - take : 0, parse = busy > drawx ? busy - drawx : 0;
@@ -1025,27 +1032,35 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     double helper = (b->gp_helper - a->gp_helper) * tk / gp, state = (b->gp_state - a->gp_state) * tk / gp;
     double tex = (b->gp_tex - a->gp_tex) * tk / gp, gpwait = (b->gp_wait - a->gp_wait) * tk / gp;
     double rbusy = (b->rt_busy_ns - a->rt_busy_ns) / 1e6 / rt, rwait = (b->rt_gpu_wait_ns - a->rt_gpu_wait_ns) / 1e6 / rt;
+    double rrec = rbusy > rwait ? rbusy - rwait : 0;  /* recording: execute() less its wait for the GPU */
+    double rsetup = (b->rt_setup_ns - a->rt_setup_ns) / 1e6 / rt, rlist = (b->rt_list_ns - a->rt_list_ns) / 1e6 / rt;
+    double rup = (b->rt_upload_ns - a->rt_upload_ns) / 1e6 / rt, rov = (b->rt_overlay_ns - a->rt_overlay_ns) / 1e6 / rt;
+    double rother = rrec > rsetup + rlist + rov ? rrec - rsetup - rlist - rov : 0;
     double gpu = (b->gpu_ns - a->gpu_ns) / 1e6 / gu;
     double part[GPU_PARTS];
     for (int k = 0; k < GPU_PARTS; k++) part[k] = (b->gpu_part_ns[k] - a->gpu_part_ns[k]) / 1e6 / sp;
-    /* the largest per-frame time of the four stages (each runs on its own core or the GPU, in parallel) */
-    const char* names[4] = {"game thread", "GP thread", "render thread", "GPU"};
-    double v[4] = {work, busy, rbusy, gpuf > 0 ? gpu : 0};
+    /* the largest per-frame time of the four stages that run in parallel (each on its own core, or the GPU), each
+     * without its waits for the next one: game thread work less its waits for the GP ring, GP thread busy (its
+     * render-thread waits already out), render thread recording (its GPU wait out), GPU time */
+    const char* names[4] = {"game thread", "GP thread", "render thread recording", "GPU"};
+    double v[4] = {own, busy, rrec, gpuf > 0 ? gpu : 0};
     int lim = 0;
     for (int k = 1; k < 4; k++) if (v[k] > v[lim]) lim = k;
     char clk[96];
     platform_clocks_str(clk, sizeof clk);  /* ", CPU x / GPU y / memory z MHz handheld" */
     const char* an = pso_area_name(b->area);
-    rt_log("[slow] %.0f s: %.1f fps shown%s | game thread %.1f ms/frame work, guest idle %.1f (%.0f game frames) | "
-           "GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f (waiting for the helper %.1f) + helper "
+    rt_log("[slow] %.0f s: %.1f fps shown%s, %llu profiler samples | game thread %.1f ms/frame work (of it waiting for "
+           "the GP ring %.1f), guest idle %.1f (%.0f game frames) | GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f (waiting for the helper %.1f) + helper "
            "%.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f (%.0f frames) | "
-           "render thread %.1f ms/frame, waiting for the GPU %.1f | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
+           "render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f, draw list %.1f "
+           "of it texture uploads %.1f, overlay and present %.1f, other %.1f) | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
            "options %.1f, upscale / present %.1f | per frame %.0f draws, %.0f vertices, %.0f primitives, %.0f fragment "
            "shader runs, EFB copies %.1f (from depth %.1f), indirect-texture draws %.1f, Z-texture draws %.1f | this "
            "second %llu texture uploads (%llu KB), %llu textures decoded, disc %llu KB |%s, internal %.2fx, %s | floor %u, "
-           "area 0x%02X %s (%s) | largest per frame: %s%s",
-           now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", work, idle, flips, busy, parse, dec,
-           decw, helper, state, tex, gpwait, gpf, rbusy, rwait, gpu, part[0], part[1], part[2], part[3],
+           "area 0x%02X %s (%s) | largest of the parallel per-frame times: %s%s",
+           now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", (unsigned long long)samples, work, ring,
+           idle, flips, busy, parse, dec, decw, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec, rsetup, rlist, rup, rov,
+           rother, gpu, part[0], part[1], part[2], part[3],
            (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,
            (b->efb_copies - a->efb_copies) / gp, (b->efb_copy_z - a->efb_copy_z) / gp, (b->ind_draws - a->ind_draws) / gp,
            (b->ztex_draws - a->ztex_draws) / gp, (unsigned long long)(b->tex_uploads - a->tex_uploads),
@@ -1083,11 +1098,19 @@ static void perf_second(void) {
         rt_log("[slow] stretch %u begins at %.0f s (floor %u, area 0x%02X %s)", g_slow.stretch_no, now_s, cur.floor, cur.area,
                *an ? an : "no name known");
     }
-    if ((kind == SEC_SLOW || kind == SEC_RECOVERY) && line_cap_take(&g_slow_cap)) slow_line(&g_pt_prev, &cur, elapsed, now_s, kind);
+    if (kind == SEC_SLOW || kind == SEC_RECOVERY) {
+        int note;
+        if (slow_line_take(&g_slow_cap, kind, &note)) slow_line(&g_pt_prev, &cur, elapsed, now_s, kind, g_ps_sec.total);
+        if (note)
+            rt_log("[slow] %u lines written: from now on one slow second in 5 gets a line (stretch and profile reports "
+                   "go on as before; %u lines at most)", g_slow_cap.written, g_slow_cap.hard);
+    }
     /* the samples of this second, and the vertex formats' growth in it */
     if (kind == SEC_SLOW) {
         prof_table_merge(&g_ps_win, &g_ps_sec);
         prof_table_merge(&g_ps_ses, &g_ps_sec);
+        g_win_secs++;
+        g_ses_secs++;
         for (unsigned i = 0; i < vn; i++) {
             /* a format's index in the copy can change as new ones appear: matched by layout */
             const VtxFmtTotals* c = &g_vf_now[i];
@@ -1106,6 +1129,7 @@ static void perf_second(void) {
         }
     } else if (kind != SEC_SKIP) {
         prof_table_merge(&g_ps_norm, &g_ps_sec);
+        g_norm_secs++;
     }
     prof_table_clear(&g_ps_sec);
     if (ev & EV_STRETCH_END) {
@@ -1134,6 +1158,10 @@ static void perf_second(void) {
 static int prof_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    /* one step above the GP thread and the timers on core 2: Horizon does not time-slice equal priorities, so at
+     * 0x3B a busy GP thread kept the sampler waiting and its samples bunched where the GP thread was idle. Each
+     * wake is a few microseconds; the samples actually taken are logged with each report. */
+    rt_thread_raise_priority();
     int old = getenv("SR_PROFILE") != NULL;
     uint64_t next_report = armGetSystemTick() + armNsToTicks(10000000000ull);
     uint64_t next_sec = armGetSystemTick() + armNsToTicks(1000000000ull);

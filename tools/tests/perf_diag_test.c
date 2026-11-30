@@ -41,13 +41,18 @@ static void test_slow(void) {
     CHECK(slow_second(&s, 0, SEC, 1, 12, &ev) == SEC_SKIP && ev == 0, "skip (paused)");
     CHECK(slow_second(&s, 0, 2 * SEC, 0, 13, &ev) == SEC_SKIP && ev == 0, "skip (2 s second)");
     CHECK(slow_second(&s, 0, 0, 0, 14, &ev) == SEC_SKIP && ev == EV_STRETCH_END, "skip (0 ns), stretch ends");
-    /* after a skip, a normal second is not a recovery (the skip broke the chain) */
-    CHECK(slow_second(&s, 30, SEC, 0, 15, &ev) == SEC_NORMAL, "normal after skip");
+    /* the last measured second (11) was slow: the first measured one after the skips is its recovery */
+    CHECK(slow_second(&s, 30, SEC, 0, 15, &ev) == SEC_RECOVERY, "recovery kept across skipped seconds");
+    CHECK(slow_second(&s, 30, SEC, 0, 15.5, &ev) == SEC_NORMAL, "then normal");
     CHECK(s.slow_total == 4 && s.skip_total == 3, "totals slow %llu skip %llu", s.slow_total, s.skip_total);
-    /* a slow second then a skip: no recovery line for the skip */
+    /* a slow second then a skip: the skip is not the recovery, the next measured second is */
     CHECK(slow_second(&s, 5, SEC, 0, 16, &ev) == SEC_SLOW, "slow");
     CHECK(slow_second(&s, 5, SEC, 1, 17, &ev) == SEC_SKIP, "skip after slow");
-    CHECK(slow_second(&s, 30, SEC, 0, 18, &ev) == SEC_NORMAL, "normal (no recovery after skip)");
+    CHECK(slow_second(&s, 30, SEC, 0, 18, &ev) == SEC_RECOVERY, "recovery after the skip");
+    CHECK(slow_second(&s, 30, SEC, 0, 19, &ev) == SEC_NORMAL, "normal");
+    /* a skip after a normal second does not make the next one a recovery */
+    CHECK(slow_second(&s, 30, SEC, 1, 20, &ev) == SEC_SKIP && slow_second(&s, 30, SEC, 0, 21, &ev) == SEC_NORMAL,
+          "normal, skip, normal");
 }
 
 static void test_cap(void) {
@@ -55,6 +60,44 @@ static void test_cap(void) {
     int w = 0;
     for (int i = 0; i < 10; i++) w += line_cap_take(&c);
     CHECK(w == 3 && c.written == 3 && c.suppressed == 7, "cap 3 of 10");
+}
+
+static void test_slow_lines(void) {
+    SlowLineCap c;
+    memset(&c, 0, sizeof c);
+    c.full = 300; c.every = 5; c.hard = 2000;
+    int note, notes = 0, w = 0;
+    /* 300 slow seconds: all written */
+    for (int i = 0; i < 300; i++) { w += slow_line_take(&c, SEC_SLOW, &note); notes += note; }
+    CHECK(w == 300 && notes == 0 && c.written == 300, "first 300 written (%d)", w);
+    /* the next 100: every 5th (20), the notice once, at the first held back */
+    int first_note_at = -1;
+    w = 0;
+    for (int i = 0; i < 100; i++) {
+        int t = slow_line_take(&c, SEC_SLOW, &note);
+        w += t;
+        if (note) { notes++; if (first_note_at < 0) first_note_at = i; }
+    }
+    CHECK(w == 20 && notes == 1 && first_note_at == 0, "every 5th after 300: %d written, %d notes at %d", w, notes, first_note_at);
+    CHECK(c.suppressed == 80, "80 held back (%u)", c.suppressed);
+    /* a recovery line follows only a written slow line */
+    c.slow_seen_after = 0;
+    slow_line_take(&c, SEC_SLOW, &note);  /* 1st after reset: held back */
+    CHECK(!slow_line_take(&c, SEC_RECOVERY, &note), "recovery after a held-back slow line: held back");
+    for (int i = 0; i < 4; i++) slow_line_take(&c, SEC_SLOW, &note);  /* the 5th is written */
+    CHECK(c.last_slow_written && slow_line_take(&c, SEC_RECOVERY, &note), "recovery after a written slow line");
+    /* the hard cap */
+    SlowLineCap h;
+    memset(&h, 0, sizeof h);
+    h.full = 10; h.every = 1; h.hard = 15;
+    w = 0;
+    for (int i = 0; i < 100; i++) w += slow_line_take(&h, SEC_SLOW, &note);
+    CHECK(w == 15 && h.suppressed == 85, "hard cap 15 (%d)", w);
+    /* before the threshold, recovery lines are always written */
+    SlowLineCap r;
+    memset(&r, 0, sizeof r);
+    r.full = 300; r.every = 5; r.hard = 2000;
+    CHECK(slow_line_take(&r, SEC_SLOW, &note) && slow_line_take(&r, SEC_RECOVERY, &note), "slow + recovery early");
 }
 
 static void test_logset(void) {
@@ -149,6 +192,7 @@ static void test_names(void) {
 int main(void) {
     test_slow();
     test_cap();
+    test_slow_lines();
     test_logset();
     test_prof();
     test_names();
