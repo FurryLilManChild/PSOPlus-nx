@@ -793,7 +793,9 @@ void tab_system() {
      * cursor or the right stick */
     ImGui::Text("PSO Episode I and II Plus native port, version %s (build %s)", g_port_version, g_build_version);
     note("A fan-made native port built from your own disc. Not affiliated with SEGA or Nintendo.");
-    benchmark_rows();
+    /* the graphics benchmark is a development tool: shown only with SR_BENCH=1 in env.txt (its recordings hold
+     * game data and are large) */
+    { const char* e = getenv("SR_BENCH"); if (e && e[0] == '1') benchmark_rows(); }
     heading("Bug reports");
     if (ImGui::Button("Save screenshot")) {
         close_menu();

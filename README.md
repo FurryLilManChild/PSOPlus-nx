@@ -115,6 +115,9 @@ Every area was tested, but that cannot rule out every bug. If you find one, plea
 
 ### Graphics benchmark
 
+A development tool, hidden in normal play: put the line `SR_BENCH=1` in `sdmc:/switch/psoplus/env.txt` (on a PC,
+set the environment variable) and the two rows appear at the top of the port menu's System page.
+
 A way to measure the graphics side alone, on exactly the same work every time (port menu, System page):
 
 1. Stand where the game is slow, open the port menu and choose **Record graphics benchmark (4 seconds)**. The
