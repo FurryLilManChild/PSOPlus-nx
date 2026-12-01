@@ -29,6 +29,13 @@
 #define OS_INTERRUPT_PI_PE_FINISH 19
 #define GX_HOST_PICTURE 0xC1  /* not a GX opcode: the runtime's own (gx_host_picture) */
 #include "pso_wide.h"           /* GX_HOST_MARK 0xC2: the 16:9 placement marks (gx_host_mark) */
+#include "bench_fmt.h"          /* GX_HOST_MEM 0xC3: memory the GP read, in a graphics benchmark recording (bench.c) */
+
+/* the graphics benchmark (bench.c): recording (GP thread), replay mode (a replay feeds the ring) */
+extern int g_bench_rec;
+extern int g_bench_replay;
+void bench_gp_cmd(const uint8_t* p, size_t n);
+void bench_gp_mem(uint32_t addr, uint32_t size);
 
 GxState g_gx;
 
@@ -299,6 +306,7 @@ static void load_indexed(int array, uint32_t v) {
     uint32_t base = g_gx.cp[0xA0 + 12 + array] & 0x3FFFFFFF, stride = g_gx.cp[0xB0 + 12 + array] & 0xFF;
     uint32_t src = 0x80000000u | (base + index * stride);
     if (g_dff_active) gx_dff_memory(src, n * 4);
+    if (g_bench_rec) bench_gp_mem(src, n * 4);
     for (uint32_t i = 0; i < n && addr + i < 0x1000; i++) {
         uint32_t w = ld32(src + 4 * i);
         if (g_gx.xf_mem[addr + i] == w) continue;
@@ -333,8 +341,21 @@ void gs_store(void) {  /* game thread: a pipe store, charged to the last functio
     gs_fn_lost++;
 }
 static void gs_dl_report(void);
+static void gx_stat_report_all(void);
+/* every 10 s from frame_pacing.c (SR_GXSTAT=1); not while a graphics benchmark records: that survey is reported
+ * whole at the recording's end (gx_stat_report_now) */
 void gx_stat_report(void) {
-    if (!gxstat_on()) return;
+    if (!gxstat_on() || g_bench_rec) return;
+    gx_stat_report_all();
+}
+/* the graphics benchmark (bench.c, GP thread): the survey on (1) or back to what it was (the value returned before) */
+int gx_stat_set(int on) {
+    int prev = gxstat_on();
+    g_gxstat = on;
+    return prev;
+}
+void gx_stat_report_now(void) { gx_stat_report_all(); }
+static void gx_stat_report_all(void) {
     gs_dl_report();
     unsigned long long tot = 0;
     for (int d = 0; d < 2; d++) for (int k = 0; k < 8; k++) tot += gs_bytes[d][k];
@@ -345,6 +366,13 @@ void gx_stat_report(void) {
         for (int k = 0; k < 7; k++)
             o += snprintf(line + o, sizeof line - o, "%s%s %llu KB (%llu)", k ? ", " : "", nm[k], gs_bytes[d][k] >> 10, gs_cmds[d][k]);
         rt_log("[gxstat] %s: %s; %llu draws, %llu vertices", d ? "inside display lists" : "immediate stream", line, gs_draws[d], gs_verts[d]);
+    }
+    {
+        unsigned long long dr = gs_draws[0] + gs_draws[1], vx = gs_verts[0] + gs_verts[1];
+        rt_log("[gxstat] draws: immediate %llu (%.1f%%), in display lists %llu (%.1f%%); vertices: immediate %llu (%.1f%%), in "
+               "display lists %llu (%.1f%%)", gs_draws[0], dr ? 100.0 * gs_draws[0] / dr : 0.0, gs_draws[1],
+               dr ? 100.0 * gs_draws[1] / dr : 0.0, gs_verts[0], vx ? 100.0 * gs_verts[0] / vx : 0.0, gs_verts[1],
+               vx ? 100.0 * gs_verts[1] / vx : 0.0);
     }
     rt_log("[gxstat] display list calls %llu, %llu KB run from them", gs_dl_calls, gs_dl_bytes >> 10);
     {
@@ -361,12 +389,13 @@ void gx_stat_report(void) {
                gs_attr[a][0], gs_attr[a][1], gs_attr[a][2], gs_attr[a][3]);
     unsigned long long st = 0;
     for (int i = 0; i < GS_FN_SLOTS; i++) st += gs_fn_n[i];
-    rt_log("[gxstat] pipe stores on the game thread: %llu (%llu not charged); by last function entered:", st, gs_fn_lost);
+    rt_log("[gxstat] pipe stores on the game thread: %llu (%llu not charged); by last function entered (share, function, stores):",
+           st, gs_fn_lost);
     for (int k = 0; k < 25 && st; k++) {
         uint32_t best = 0; int bi = -1;
         for (int i = 0; i < GS_FN_SLOTS; i++) if (gs_fn_n[i] > best) { best = gs_fn_n[i]; bi = i; }
         if (bi < 0) break;
-        rt_log("[gxstat]   %5.1f%%  %08X", 100.0 * best / st, gs_fn[bi]);
+        rt_log("[gxstat]   %5.1f%%  %08X  %u", 100.0 * best / st, gs_fn[bi], best);
         gs_fn_n[bi] = 0;
     }
     memset(gs_bytes, 0, sizeof gs_bytes); memset(gs_cmds, 0, sizeof gs_cmds); memset(gs_attr, 0, sizeof gs_attr);
@@ -389,15 +418,27 @@ static void gs_dl_report(void) {
     int distinct = 0;
     for (int i = 0; i < GS_DL_SLOTS; i++) if (gs_dla[i]) { calls += gs_dlc[i]; distinct++; }
     if (!calls) return;
-    rt_log("[gxstat] %d different display lists; the 20 called most (address, size, calls, vertices):", distinct);
+    rt_log("[gxstat] %d different display lists, %llu calls; the 20 called most (address, size, calls, share of calls, vertices):",
+           distinct, calls);
     for (int k = 0; k < 20; k++) {
         uint32_t best = 0; int bi = -1;
         for (int i = 0; i < GS_DL_SLOTS; i++) if (gs_dlc[i] > best) { best = gs_dlc[i]; bi = i; }
         if (bi < 0) break;
-        rt_log("[gxstat]   %08X %6u B  %5.1f%% of calls  %llu vertices", gs_dla[bi], gs_dls[bi], 100.0 * best / calls, gs_dlv[bi]);
+        rt_log("[gxstat]   %08X %6u B  %u calls  %5.1f%% of calls  %llu vertices", gs_dla[bi], gs_dls[bi], best,
+               100.0 * best / calls, gs_dlv[bi]);
         gs_dlc[bi] = 0;
     }
     memset(gs_dla, 0, sizeof gs_dla); memset(gs_dlc, 0, sizeof gs_dlc); memset(gs_dlv, 0, sizeof gs_dlv);
+}
+/* the survey's counters emptied (a graphics benchmark recording starts: its survey covers only its frames) */
+void gx_stat_reset(void) {
+    memset(gs_bytes, 0, sizeof gs_bytes); memset(gs_cmds, 0, sizeof gs_cmds); memset(gs_attr, 0, sizeof gs_attr);
+    memset(gs_verts, 0, sizeof gs_verts); memset(gs_draws, 0, sizeof gs_draws);
+    memset(gs_fn, 0, sizeof gs_fn); memset(gs_fn_n, 0, sizeof gs_fn_n);
+    gs_dl_calls = gs_dl_bytes = gs_fn_lost = 0;
+    memset(gs_dla, 0, sizeof gs_dla); memset(gs_dlc, 0, sizeof gs_dlc); memset(gs_dlv, 0, sizeof gs_dlv);
+    extern unsigned long long g_cull_draws, g_cull_off, g_cull_behind, g_cull_verts, g_cull_off_verts;
+    g_cull_draws = g_cull_off = g_cull_behind = g_cull_verts = g_cull_off_verts = 0;
 }
 static inline void gs_cmd(int depth, int kind, size_t n) {
     if (g_gxstat == 1) { gs_bytes[depth > 0][kind] += n; gs_cmds[depth > 0][kind]++; }
@@ -406,6 +447,7 @@ static inline void gs_cmd(int depth, int kind, size_t n) {
 static void call_display_list(uint32_t addr, uint32_t size, int depth) {
     if (depth > 4 || size > 0x4000000) return;
     if (g_dff_active) gx_dff_memory(addr, size);
+    if (g_bench_rec) bench_gp_mem(addr, size);
     const uint8_t* p = mem_phys(addr & 0x03FFFFFF);
     int cull_enabled(void);
     uint32_t gx_bounds_mark(void);
@@ -442,9 +484,12 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
     g_parse_depth = depth;
     void gx_dff_cmd(const uint8_t* p, size_t n);
     size_t mark = 0;  /* SR_DFF: each whole command of the immediate stream is recorded after it ran */
+    size_t bmark = 0;  /* the graphics benchmark: the same, our own commands included */
     while (i < len) {
         if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
+        if (g_bench_rec && depth == 0 && i > bmark) bench_gp_cmd(p + bmark, i - bmark);
         mark = i;
+        bmark = i;
         uint8_t cmd = p[i];
         size_t left = len - i;
         if (cmd == 0x00) { i++; continue; }                             /* NOP */
@@ -498,6 +543,16 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
             mark = i;  /* not a GX command: kept out of an SR_DFF recording */
             continue;
         }
+        if (cmd == GX_HOST_MEM && depth == 0 && g_bench_replay) {      /* ours: memory the GP read when recorded */
+            if (left < GX_HOST_MEM_HEAD) { g_parse_need = GX_HOST_MEM_HEAD; break; }
+            uint32_t a = rd32(p + i + 1), n = rd32(p + i + 5);
+            if (left < GX_HOST_MEM_HEAD + (size_t)n) { g_parse_need = GX_HOST_MEM_HEAD + (size_t)n; break; }
+            a &= 0x03FFFFFF;
+            if (a < GUEST_RAM_SIZE && n <= GUEST_RAM_SIZE - a) memcpy(mem_phys(a), p + i + GX_HOST_MEM_HEAD, n);
+            i += GX_HOST_MEM_HEAD + n;
+            mark = i;
+            continue;
+        }
         if (cmd == 0x61) {                                              /* LOAD_BP_REG */
             if (left < 5) break;
             load_bp(rd32(p + i + 1));
@@ -535,6 +590,7 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
         i++;
     }
     if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
+    if (g_bench_rec && depth == 0 && i > bmark) bench_gp_cmd(p + bmark, i - bmark);
     g_parse_depth = saved_depth;
     return i;
 }
@@ -958,6 +1014,19 @@ void gx_host_mark(const uint8_t* b, int n) {
     }
     if (g_gx_async) ring_push(b, (size_t)n);
     else gp_feed(b, (size_t)n);
+}
+
+/* the graphics benchmark's replay (bench.c): a recorded frame's stream into the GP ring. Only while no game runs
+ * (replay mode): the replay thread is then the ring's one producer, as the game thread is otherwise. */
+void gx_bench_push(const uint8_t* b, size_t n) {
+    while (n) {
+        size_t k = n < (1u << 20) ? n : (1u << 20);
+        if (g_gx_async) ring_push(b, k);
+        else gp_feed(b, k);
+        b += k;
+        n -= k;
+    }
+    if (g_gx_async) ring_kick();
 }
 
 int gx_async(void) { return g_gx_async; }

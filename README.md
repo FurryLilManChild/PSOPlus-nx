@@ -110,6 +110,27 @@ areas; 4:3 is the lightest.
 
 Every area was tested, but that cannot rule out every bug. If you find one, please report it (see below).
 
+### Graphics benchmark
+
+A way to measure the graphics side alone, on exactly the same work every time (port menu, System page):
+
+1. Stand where the game is slow, open the port menu and choose **Record graphics benchmark (4 seconds)**. The
+   menu closes and the next 120 frames are recorded (the game may stutter while it records). The log says
+   `[bench] recording done` when it is finished.
+2. Choose **Run graphics benchmark** (shown with the recording's size and date) and confirm. The game closes.
+3. Open the game again: instead of the game, the recording is played back four times (the first pass warms up,
+   the other three are measured) and the game closes again by itself. The timings are in that launch's log
+   (`[bench]` lines). The next launch starts the game as usual.
+
+The replay is never fed faster than 30 frames a second, so its fps figure only says whether 30 was held: the
+result is the time per frame of each part (the GP thread, the render thread, the graphics chip). It replays the
+game's graphics with the game's memory as it was at the start of each frame, so it is representative of the spot
+you recorded, not an exact copy of live play.
+
+The recording is `sdmc:/switch/psoplus/bench/record.bin` (the one before it is kept as `record.prev.bin`; on a
+PC, `bench/` in the game's folder). It holds a copy of the game's memory and graphics data, so it is game data:
+**do not share it** or attach it to an issue. Send the log instead.
+
 ## Known issues
 
 - The ending movies use a different path from the opening movies and have not been checked on the console yet.

@@ -55,6 +55,10 @@ settings.ini
 mods/
 crash.txt
 
+# graphics benchmark recordings (bench.c): game memory and graphics data
+bench/
+record*.bin
+
 # ninja state written by configure.py / ninja
 build.ninja
 .ninja_deps

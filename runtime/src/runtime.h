@@ -14,6 +14,7 @@ const char* platform_disc_path(void);       /* default location of the game's di
 const char* platform_save_path(void);       /* memory card image for slot A */
 const char* platform_settings_path(void);   /* settings.ini (settings.c) */
 const char* platform_mods_dir(void);        /* the mods folder (mods.c, docs/MODDING.md) */
+const char* platform_bench_dir(void);       /* the graphics benchmark's folder (bench.c): record.bin, run_next */
 void platform_set_handheld_gpu(int on);  /* Switch: the 384 MHz handheld GPU configuration on/off; elsewhere nothing */
 void platform_clocks_str(char* out, size_t n);  /* Switch: ", CPU x / GPU y / memory z MHz docked"; elsewhere "" */
 /* the CPU clock setting (Settings.cpu_clock; Switch: set only while the game has focus, set back to stock on

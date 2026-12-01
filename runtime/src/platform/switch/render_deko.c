@@ -25,6 +25,7 @@
 #include "perf_diag.h"
 #include "runtime.h"
 #include "settings.h"
+#include "ubo_copy.h"
 #include "third_party/stb_image_write.h"  /* the implementation is compiled in runtime/src/texpack.c */
 
 void input_init(void);
@@ -1564,8 +1565,15 @@ static void execute(GxFrame* f) {
     int ubo_ok = f->nunis * ustride + f->nxtabs * xstride <= SLOT_UBO;
     uint64_t tc4 = armGetSystemTick(), cpu4 = rt_thread_cpu_ns();
     if (ubo_ok) {
-        for (uint32_t i = 0; i < f->nunis; i++) memcpy(cpu + uoff + i * ustride, &f->unis[i], sizeof(GxUniforms));
-        for (uint32_t i = 0; i < f->nxtabs; i++) memcpy(cpu + xoff_ubo + i * xstride, &f->xtabs[i], sizeof(GxXTab));
+        /* the method: 0 (memcpy per block) except in the graphics benchmark's measured passes (bench.c, ubo_copy.h) */
+        extern volatile int g_ubo_copy_method;
+        static UboStaging staging;
+        int m = g_ubo_copy_method;
+        if (m < 0 || m >= UBO_COPY_METHODS) m = UBO_COPY_MEMCPY;
+        if (ubo_copy_blocks(m, cpu + uoff, f->unis, f->nunis, sizeof(GxUniforms), ustride, f->xtabs, f->nxtabs,
+                            sizeof(GxXTab), xstride, &staging))
+            ubo_copy_blocks(UBO_COPY_MEMCPY, cpu + uoff, f->unis, f->nunis, sizeof(GxUniforms), ustride, f->xtabs,
+                            f->nxtabs, sizeof(GxXTab), xstride, &staging);
     }
     {   /* the copies' times and sizes ([slow] render section, [deko3d] lines) */
         uint64_t tc5 = armGetSystemTick(), cpu5 = rt_thread_cpu_ns();
@@ -1844,6 +1852,14 @@ void render_submit(GxFrame* f) {
 
 int render_poll_quit(void) { return 0; }
 
+/* every submitted frame drawn (the graphics benchmark's replay waits for it at the end of a pass) */
+int render_frames_idle(void) {
+    mtx_lock(&g_lock);
+    int idle = !g_pending && g_nfree == 2 && !g_dbg_exec;
+    mtx_unlock(&g_lock);
+    return idle;
+}
+
 static int render_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);
@@ -1855,6 +1871,10 @@ static int render_thread(void* arg) {
             mtx_unlock(&g_lock);
             input_pump();
             if (!appletMainLoop()) exit(0);
+            if (overlay_take_quit_request()) {  /* the graphics benchmark leaving the game (bench.c) */
+                rt_log("[deko3d] leaving the game (quit request)");
+                exit(0);
+            }
             pause_tick();  /* the port menu over the paused game */
             mtx_lock(&g_lock);
             if (!g_pending) {
@@ -1869,6 +1889,10 @@ static int render_thread(void* arg) {
         mtx_unlock(&g_lock);
         input_pump();
         if (!appletMainLoop()) exit(0);
+        if (overlay_take_quit_request()) {  /* the graphics benchmark leaving the game (bench.c) */
+            rt_log("[deko3d] leaving the game (quit request)");
+            exit(0);
+        }
         g_dbg_exec = 1;
         execute(f);
         g_dbg_exec = 0;

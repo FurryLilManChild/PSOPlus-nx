@@ -12,7 +12,8 @@
 #include "runtime.h"
 
 static uint8_t g_tmem[0x100000];  /* 1 MiB: TLUTs are loaded into the upper half */
-const uint8_t* gx_tmem(void) { return g_tmem; }  /* gx_dff.c */
+const uint8_t* gx_tmem(void) { return g_tmem; }  /* gx_dff.c, bench.c */
+void gx_tmem_set(const uint8_t* src) { memcpy(g_tmem, src, sizeof g_tmem); }  /* bench.c's replay: TMEM at the start */
 
 #define MAX_TEX 65536
 static GxTexture* g_tex[MAX_TEX];
@@ -279,9 +280,19 @@ void gx_texture_load_tlut(void) {
     g_last_tlut_src[(tmem >> 9) & 0x3FF] = src;  /* for SR_TEXWATCH */
     /* the palette as it was when the game issued the load (gx_fifo.c), else RAM now */
     int gx_tlut_snapshot_copy(uint32_t v64, uint32_t v65, uint8_t* dst, uint32_t len);
-    if (gx_tlut_snapshot_copy(g_gx.bp[0x64], g_gx.bp[0x65], g_tmem + tmem, count)) return;
+    /* the graphics benchmark records the palette as loaded (from the game-time copy or RAM) as memory the GP read at
+     * the source address: a replay has no game-time copies and reads RAM there (bench.c bench_gp_tlut) */
+    extern int g_bench_rec;
+    void bench_gp_tlut(uint32_t src, const uint8_t* data, uint32_t n);
+    if (gx_tlut_snapshot_copy(g_gx.bp[0x64], g_gx.bp[0x65], g_tmem + tmem, count)) {
+        if (g_bench_rec && src + count <= GUEST_RAM_SIZE) bench_gp_tlut(src, g_tmem + tmem, count);
+        return;
+    }
     { extern int g_dff_active; void gx_dff_memory(uint32_t, uint32_t); if (g_dff_active) gx_dff_memory(src, count); }
-    if (src + count <= GUEST_RAM_SIZE) memcpy(g_tmem + tmem, mem_phys(src), count);
+    if (src + count <= GUEST_RAM_SIZE) {
+        memcpy(g_tmem + tmem, mem_phys(src), count);
+        if (g_bench_rec) bench_gp_tlut(src, g_tmem + tmem, count);
+    }
 }
 
 void gx_texture_set_copy(uint32_t addr, uint32_t w, uint32_t h, int id) {

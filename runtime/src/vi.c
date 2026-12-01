@@ -279,6 +279,9 @@ static int vi_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
     rt_thread_name("vi");
+    /* above the GP thread on core 2 (as the ai thread, dsp.c): retraces on time; it sleeps between fields (2 ms at most
+     * per sleep) and does a few checks per wake */
+    rt_thread_raise_priority();
     g_field_start = rt_ticks();
     for (;;) {
         uint64_t next = g_field_start + TICKS_PER_FIELD;

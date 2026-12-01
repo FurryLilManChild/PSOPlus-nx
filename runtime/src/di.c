@@ -164,10 +164,13 @@ void di_det_poll(void) {
 static int di_timer(void* arg) {
     (void)arg;
     /* core 2, with the other device threads: on core 0 the game thread, often spinning in guest
-     * code, kept this thread from running (Horizon does not time-slice equal priorities), so disc
+     * code, kept this thread from running (equal priorities are only rotated every 10 ms), so disc
      * reads completed seconds late (10-30 s stalls at boot, freezes in races) */
     rt_thread_pin(2);
     rt_thread_name("di timer");
+    /* above the GP thread on core 2 (as the ai thread, dsp.c): disc completions on time; it waits between the pieces of
+     * a read (16 KB each, copied from the SD card, then a timed wait) */
+    rt_thread_raise_priority();
     mtx_lock(&g_di_lock);
     for (;;) {
         if (g_di_done_at < 0) { cnd_wait(&g_di_cv, &g_di_lock); continue; }

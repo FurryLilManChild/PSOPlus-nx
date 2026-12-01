@@ -1,5 +1,76 @@
 # Progress log (newest first)
 
+## 2026-12-01: Speed test 3: audio and timer priority, a second decode helper, the graphics benchmark (test build, not yet run on the console)
+
+Measured before (Barba Ray, stock clocks): game thread about 15 ms a frame on core 0 and idle about 28; core 1 decode
+helper 23.5, render 17.3, ax 0.6 (full); core 2 GP thread 31.6. Since speed test 2 the GP thread rarely blocks, so the
+other threads of its priority on core 2 ran late (a thread of equal priority that wakes waits until the running one
+blocks or until the kernel, Atmosphere's mesosphere, rotates the priority-59 queue of cores 0-2, every 10 ms: far too
+late for 5 ms audio blocks): AX frames fell from about 192 to 140-156 a second (200 needed), garbled audio. The five changes approved:
+
+- Audio and timers. The ai thread (dsp.c), the retrace thread (vi.c), the decrementer (sched.c "dec") and the disc
+  timer (di.c) run one step above the GP thread (rt_thread_raise_priority at their start), as the ax mixer and the
+  profiler already did. Each only sleeps or waits between short bursts; the ai thread now also sleeps when the game's
+  DMA block length is 0 (its clock would not move: a busy loop above the GP thread). The [slow] line ends with
+  "| audio N AX frames/s".
+- helper0: a second vertex decode helper on core 0, at the game thread's priority, working only while the game
+  thread waits for an interrupt with nothing to run (sched.c sets "guest idle" just before its two timed waits and
+  clears it on waking). It takes jobs from the same queue with the same claim, only jobs of at most 128 vertices, and
+  gives the core back (rt_thread_yield) between jobs once it has run 50 us, and when the flag clears. It never yields
+  inside a job: gx_decode_sync waits for claimed jobs, and a job left half done would wait for the whole of the game
+  thread's next run. So a game thread woken by an interrupt waits at most one slice plus one small job, and the GP
+  thread waits at most one small job for helper0, except when the kernel's 10 ms rotation of priority 59 gives core 0
+  to the game thread in the middle of one of helper0's jobs: then the GP thread, after 100 us, decodes that job itself.
+  helper0 decodes into a buffer of its own and copies its vertices into the frame only if it wins a compare-and-swap
+  on the job's state against the GP thread's takeover, so each job is written and counted exactly once and helper0
+  never writes the frame after a takeover. The job pool is double-buffered by generation (each sync moves to the
+  other half; the claim counter carries the generation), and a sync waits only if helper0 is still inside a job of
+  the half it is about to reuse, two syncs later. Takeovers and those waits are counted in the split lines. The old
+  helper is "helper1" (core 1). The wakes: each helper sleeps
+  on its own condition variable with its own sleeping flag (one lock); the GP thread wakes each sleeper once a batch
+  of 16 waits, helper0 only while the game idles; nothing depends on a wake (2 ms timed waits, and the sync runs every
+  unclaimed job itself). SR_HELPER0=0 (env.txt) leaves helper0 out; SR_DECODE_HELPER=0 still turns both off.
+  Measured: draws and vertices decoded per frame by the GP thread, helper1 and helper0, helper0's decode ms and its
+  longest run between yields (per second in [slow], per 120 frames in a new "[perf]   vertex decode split" line).
+- The graphics benchmark (bench.c, bench_fmt.c; README "Graphics benchmark"). Port menu, System page: "Record graphics
+  benchmark (4 seconds)" records 120 frames from the GP thread's next frame boundary to
+  sdmc:/switch/psoplus/bench/record.bin (record.tmp while it records; the one before kept as record.prev.bin): the
+  start state (GxState, the GP side's 16:9 placement state, TMEM, all of guest RAM), then per frame the RAM changes
+  since the last boundary (against a shadow copy, runs closer than 64 bytes merged), the frame's immediate stream as
+  the parser consumed it (our own 0xC1 / 0xC2 commands included) and, before the command that read it, the memory the
+  GP read (display lists, indexed XF loads, TLUT loads as loaded) as a new runtime command 0xC3 GX_HOST_MEM, written
+  only when the replay's RAM would not already hold those bytes. Stops early at 600 MB. "Run graphics benchmark"
+  (shown with the recording's size and date) leaves a marker and closes the game; at the next start the program runs
+  no game: the GP and render sides only, fed by a replay thread that puts the start state back before each pass,
+  applies each frame's RAM changes once the GP thread has consumed the frame before, and pushes the frame's stream
+  into the GP ring at 30 frames a second at most. Pass 1 warms up; passes 2-4 are measured, one "[bench] pass" line
+  each (fps; GP thread parts; render thread recording, copies, draw list; GPU; draws in and out; vertices). Then the
+  program closes. Frames are held in memory when they fit 256 MB, otherwise read from the card in each pass. The
+  replay's fps is capped at 30 (the ms per frame figures are the result), and its vertex arrays and textures are as
+  of each frame boundary: representative of live play, not identical. The recording holds game data: never shared, never committed (.gitignore: bench/, record*.bin).
+- The survey: the SR_GXSTAT survey runs for the recording's frames and is reported at its end; its lines now give
+  the pipe stores' counts by game function, each display list's calls, and the draws and vertices immediate against
+  inside display lists.
+- The register blocks copy, three ways (ubo_copy.h): 0 memcpy per block (as before, and always outside a replay),
+  1 a 16-byte NEON copy per block, 2 the layout built in a cached staging buffer and copied in one memcpy; the
+  benchmark's passes 2, 3 and 4 use 0, 1 and 2, with the existing wall and on-CPU timers.
+
+tools/read_log.py: a "benchmark" section (every [bench] line, the survey after a recording, the passes side by side),
+the [slow] line's decode split and AX frames averaged, the new [perf] split line; older logs read as before.
+
+Checks: bench_fmt_test 44 checks pass (header and records through a file and memory, RAM changes exact with the
+merge rule, the 0xC3 layout, a synthetic record and replay twice giving the recorded RAM); ubo_copy_test 527 checks
+pass (the three methods give the same block bytes, and the same whole span over a zeroed slot; method 2 writes zeros
+in the padding, which the GPU never reads); perf_diag_test 73 and vdec_test 24,204 pass, and the other host tests that
+build here; the Switch build compiles and links with no new warnings; read_log.py reads lines made from the new
+format strings.
+
+The next console runs should show: the AX frames back near 200 a second in the [slow] lines and clean audio (the
+timers' lateness in "[perf] ... timer late" should fall); helper0's share of the decoding and its longest run between
+yields (expected under about 100 us) in the split lines, and whether the GP thread's "waiting for the helper" and its
+busy time fell; then a recording in the boss fight, its [bench] and [gxstat] lines, and a replay launch's three
+measured passes (the copy methods against each other, and the GP / render / GPU times of the same frames).
+
 ## 2026-11-30: Speed test 2: merged draws, batched helper wakes, CPU time by thread (test build, not yet run on the console)
 
 The three changes approved after speed test 1:

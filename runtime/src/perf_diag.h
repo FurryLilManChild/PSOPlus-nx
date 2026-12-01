@@ -42,6 +42,13 @@ typedef struct PerfTotals {
      * for the lock; and the wakes */
     uint64_t gp_wake, gp_wake_lock, gp_wakes;
     uint64_t plan_hits, plan_misses;  /* the recent plans table (gx_vdec.h) */
+    /* the vertex decode split: draws (jobs) and vertices decoded by [0] the GP thread (inline and the jobs it ran
+     * itself), [1] helper1 (core 1), [2] helper0 (core 0, while the game idles); helper0's decode time (ticks) */
+    uint64_t dec_jobs[3], dec_verts[3], h0_ticks;
+    /* helper0's jobs the GP thread decoded itself (helper0 preempted mid-job), and the GP thread's waits for helper0 to
+     * leave a half of the job pool before reusing it (ticks) */
+    uint64_t h0_takeovers, h0_guard_ticks;
+    uint64_t ax_frames;          /* ax.c: AX command lists mixed (one per 5 ms audio frame; 200 a second needed) */
     uint64_t draws, verts;
     uint64_t efb_copies, efb_copy_z, ind_draws, ztex_draws;
     uint64_t tex_decodes, tex_decode_bytes;  /* gx_texture.c: textures decoded (new or changed) */

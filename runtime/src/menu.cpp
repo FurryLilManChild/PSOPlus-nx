@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bench.h"
 #include "imgui.h"
 #include "imgui_internal.h"  /* NavMoveRequestTryWrapping */
 #include "menu_raster.h"
@@ -713,6 +714,72 @@ void tab_controls() {
 #endif
 }
 
+/* the graphics benchmark (bench.c): record 4 seconds of the game's graphics here, replay them at the next start */
+void benchmark_rows() {
+    heading("Graphics benchmark");
+    if (bench_replay_mode()) {
+        note("The benchmark is running; the game closes when it is done.");
+        return;
+    }
+    unsigned frames = 0;
+    int st = bench_record_state(&frames);
+    ImGui::BeginDisabled(st != 0);
+    if (ImGui::Button("Record graphics benchmark (4 seconds)")) {
+        close_menu();
+        bench_request_record();
+    }
+    ImGui::EndDisabled();
+    help("Records the next 4 seconds of the game's graphics (120 frames) to the card, with the game's memory, for the "
+         "benchmark below. Stand where the game is slow, then choose this; the game may stutter while it records. The "
+         "file holds game data: do not share it.");
+    if (st == 1) note("Recording starts with the next frame.");
+    else if (st == 2) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "Recording: %u of %d frames.", frames, BENCH_FRAMES);
+        note(msg);
+    }
+    char info[96];
+    if (!bench_recording_info(info, sizeof info)) {
+        note("No recording yet.");
+        return;
+    }
+    if (ImGui::Button("Run graphics benchmark")) {
+        g_quit_popup = true;  /* a confirm dialog is open: B cancels it (overlay_input) */
+        ImGui::OpenPopup("Run the graphics benchmark?");
+    }
+    help("Leaves the game; the next time you open it, the recording is played back four times with no game running "
+         "and the timings go to the log, then the game closes again.");
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(info);
+    ImGui::SetNextWindowPos(ImVec2(OVERLAY_W * 0.5f, OVERLAY_H * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Run the graphics benchmark?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+        note("The game closes now. The benchmark runs the next time you open the game, then the game closes again.");
+        note("Progress since your last save in the game is lost.");
+        static bool failed;
+        if (failed) warn("Could not write to the card: the benchmark was not set up.");
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", ImVec2(140, 0)) || !g_quit_popup) {
+            g_quit_popup = false;
+            failed = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();  /* A straight away cancels */
+        ImGui::SameLine();
+        if (ImGui::Button("Run", ImVec2(140, 0))) {
+            if (bench_schedule_run() == 0) {
+                g_quit_popup = false;
+                ImGui::CloseCurrentPopup();
+                close_menu();
+                g_quit_request = 1;  /* the render thread leaves the game at the end of its frame */
+            } else {
+                failed = true;
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
 void tab_system() {
     heading("PSO Episode I and II Plus native port");
     ImGui::Text("Version %s (build %s)", g_port_version, g_build_version);
@@ -768,6 +835,7 @@ void tab_system() {
         note(msg);
     }
 #endif
+    benchmark_rows();
 }
 
 void quit_row() {

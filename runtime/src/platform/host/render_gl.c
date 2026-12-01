@@ -1649,6 +1649,14 @@ static int render_thread(void* arg) {
     return 0;
 }
 
+/* every submitted frame drawn (the graphics benchmark's replay waits for it at the end of a pass) */
+int render_frames_idle(void) {
+    mtx_lock(&g_lock);
+    int idle = !g_pending && g_nfree == 4;
+    mtx_unlock(&g_lock);
+    return idle;
+}
+
 void render_start(void) {
     mtx_init(&g_lock, mtx_plain);
     cnd_init(&g_cv);

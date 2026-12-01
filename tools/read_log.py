@@ -11,8 +11,12 @@ WRONG BUILD. Otherwise prints the facts, each with the log line it comes from:
   pace       the [pace] lines (frames per second, game work, GPU)
   slow       slow stretches ([slow] stretch lines; each slow second has a full [slow] line in the log)
   timing     the [slow] lines' GP thread and render thread parts averaged (every line format so far: speed test 2's
-             adds the helper wakes, the copy's CPU time and the draws merged), the CPU by thread lines averaged per
-             core and thread, the last [perf] draw processing parts and [deko3d] lines, the last vertex format report
+             adds the helper wakes, the copy's CPU time and the draws merged; speed test 3's the decode split between
+             the GP thread, helper1 and helper0, and the audio frames a second), the CPU by thread lines averaged per
+             core and thread, the last [perf] draw processing parts, decode split and [deko3d] lines, the last vertex
+             format report
+  benchmark  the graphics benchmark's [bench] lines (recording progress, the replay's passes) and the GX survey
+             ([gxstat]) written at the end of a recording
   area       the game's floor / area changes ([area]), the port menu's pause ([menu], [pause])
   devices    unmodelled register accesses ([mmio]), DSP/AX, disc and card errors
   err        the .err.log beside a numbered Switch log (logs/psoplus-NNN.log): a fatal error's message
@@ -47,6 +51,11 @@ SLOW_RT_NEW = re.compile(r"recording {0} \(vertex and state copies {0} \[vertice
                          r"images {0} ms {0} MB, register blocks and chunk tables {0} ms {0} MB, other setup {0}; {0} register "
                          r"blocks, {0} chunk tables\], draw list {0}".format(NUM))
 SLOW_RT_OLD = re.compile(r"recording {0} \(vertex and state copies {0}, draw list {0}".format(NUM))
+# speed test 3: who decoded the vertices, helper0's longest run, and the audio frames a second
+SLOW_SPLIT = re.compile(r"decode split: GP thread {0} draws {0} vertices, helper1 {0} jobs {0} vertices, helper0 {0} jobs {0} "
+                        r"vertices {0} ms, helper0 longest run between yields {0} us(?:, taken over from helper0 {0}, waiting "
+                        r"for helper0 to leave the pool {0} ms)?".format(NUM))
+SLOW_AX = re.compile(r"\| audio {0} AX frames/s".format(NUM))
 
 
 def slow_timing(lines):
@@ -78,6 +87,16 @@ def slow_timing(lines):
         return [sum(c) / len(rows) for c in zip(*rows)]
 
     out = []
+    split = [[float(x or 0) for x in m.groups()] for m in (SLOW_SPLIT.search(l) for l in lines if "[slow]" in l) if m]
+    if split:
+        a = avg(split)
+        out.append("decode split (%d [slow] lines of speed test 3's format, average per frame): GP thread %.0f draws %.0f vertices, "
+                   "helper1 %.0f jobs %.0f vertices, helper0 %.0f jobs %.0f vertices %.2f ms; helper0 longest run between yields "
+                   "%.0f us on average, %.0f us at most; jobs taken over from helper0 %.2f, waiting for helper0 to leave the pool "
+                   "%.3f ms" % tuple([len(split)] + a[:8] + [max(r[7] for r in split)] + a[8:]))
+    ax = [float(m.group(1)) for m in (SLOW_AX.search(l) for l in lines if "[slow]" in l) if m]
+    if ax:
+        out.append("audio (%d [slow] lines): %.0f AX frames/s on average, lowest %.0f (200 needed)" % (len(ax), sum(ax) / len(ax), min(ax)))
     if gp_v3:
         a = avg(gp_v3)
         out.append("GP (%d [slow] lines of speed test 2's format, average ms/frame): busy %.1f, parsing and other %.1f, vertex "
@@ -144,6 +163,32 @@ def cpu_by_thread(lines):
     return ["CPU by thread (%d [slow] lines, average ms/frame): %s" % (nlines, "; ".join(parts))]
 
 
+def benchmark(lines):
+    """the graphics benchmark: every [bench] line (recording, the replay's passes) and the [gxstat] survey that follows a
+    recording's end; the passes' fps and GP / render / GPU ms side by side"""
+    out, survey = [], False
+    for i, l in enumerate(lines):
+        if "[bench]" in l:
+            out.append("%6d: %s" % (i + 1, l.strip()[:600]))
+            survey = "GX survey" in l
+        elif survey and "[gxstat]" in l:
+            out.append("%6d: %s" % (i + 1, l.strip()[:300]))
+        elif survey and l.strip():
+            survey = False
+    passes = [m for m in (BENCH_PASS.search(l) for l in lines) if m]
+    for m in passes:
+        r = BENCH_RT.search(m.string)
+        rt = ("render thread %s ms (recording %s, register blocks %s, on the CPU %s, draw list %s, waiting for the GPU %s), GPU %s ms"
+              % r.groups()) if r else "render thread n/a"
+        out.append("pass %s, copy method %s: %s fps; GP thread %s ms/frame; %s" % (m.group(1), m.group(2), m.group(3), m.group(4), rt))
+    return out or ["(no lines)"]
+
+
+BENCH_PASS = re.compile(r"\[bench\] pass (\d+) \(copy method (\d+)\): fps {0} .*?; GP thread {0} ms/frame".format(NUM))
+BENCH_RT = re.compile(r"render thread {0} ms \(recording {0}: .*?register blocks and chunk tables {0} \(on the CPU {0}\); "
+                      r"draw list {0}; waiting for the GPU {0}\), GPU {0} ms".format(NUM))
+
+
 def last_with(lines, pat, after=0):
     """the last line matching pat (with its number) and the `after` lines that follow it"""
     hit = None
@@ -185,6 +230,7 @@ def main():
             print("%-10s %6d: %s" % (tag if k == 0 else "", i, l.strip()[:220]))
     timing = slow_timing(lines) + cpu_by_thread(lines)
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+draw processing parts")]
+    timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+vertex decode split")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\] .*draws per frame")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\]\s+recording copies")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"vertex formats by (decode|decode and setup) time", 5)
@@ -193,6 +239,8 @@ def main():
         print("%-10s (no lines)" % "timing")
     for k, l in enumerate(timing):
         print("%-10s %s" % ("timing" if k == 0 else "", l))
+    for k, l in enumerate(benchmark(lines)):
+        print("%-10s %s" % ("benchmark" if k == 0 else "", l))
     if a.log.endswith(".log") and not a.log.endswith(".err.log"):
         err = a.log[:-4] + ".err.log"
         try:

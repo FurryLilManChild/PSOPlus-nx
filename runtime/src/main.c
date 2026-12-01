@@ -9,6 +9,7 @@
 #include <threads.h>
 #include <time.h>
 
+#include "bench.h"
 #include "gx.h"
 #include "gx_render.h"
 #include "recomp_table.h"
@@ -117,7 +118,10 @@ int main(int argc, char** argv) {
 #endif
     platform_init();
     rt_log("[build] %s (version %s)", g_build_version, g_port_version);  /* tools/read_log.py finds the commit here */
-    const char* disc = argc > 1 ? argv[1] : platform_disc_path();
+    /* the graphics benchmark's replay (bench.c), asked for by the port menu before the last exit: no disc (finding it
+     * may convert an RVZ image), no game code, the save left alone */
+    int bench = bench_replay_requested();
+    const char* disc = bench ? "" : argc > 1 ? argv[1] : platform_disc_path();
     mem_init();
     settings_load();
     { void net_init(void); net_init(); }  /* online play: native sockets (net_native.c) */
@@ -128,6 +132,20 @@ int main(int argc, char** argv) {
         platform_bug_report(name, sizeof name);
     }
 #endif
+    if (bench) {  /* the replay: the GP and render sides only, fed from the recording */
+        cpu_init(&g_main_cpu);  /* the time base */
+        sched_init();           /* interrupt posting (the GP raises PE interrupts: they stay queued, nothing runs them) */
+        gx_init();
+        render_start();
+        di_init();              /* only its lock and statistics are used (the [perf] lines) */
+        vi_init();
+        profile_start();
+        bench_replay_start();
+        for (;;) {
+            struct timespec ts = {3600, 0};
+            thrd_sleep(&ts, NULL);
+        }
+    }
     { void netplay_init(void); netplay_init(); }
      /* SR_RECORD / SR_REPLAY / SR_NET (they turn SR_DETCLOCK on) */
 #ifdef SR_IOS

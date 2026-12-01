@@ -321,6 +321,14 @@ void sched_idle_split(uint64_t* idle, uint64_t* waiting_gp) {
     g_spin_idle = g_spin_idle_gp = 0;
 }
 
+/* "guest idle": set just before the game thread waits for an interrupt with no ready guest thread (the two timed
+ * waits below) and cleared as soon as it wakes. The second vertex decode helper (gx_render.c helper0, on this
+ * core at the same priority) takes jobs only while it is set; the benchmark replay (bench.c) sets it while its
+ * thread waits. */
+static _Atomic int g_guest_idle;
+int sched_guest_idle(void) { return atomic_load_explicit(&g_guest_idle, memory_order_relaxed); }
+void sched_set_guest_idle(int on) { atomic_store_explicit(&g_guest_idle, on, memory_order_relaxed); }
+
 /* SR_DETCLOCK: the CPU idles (no ready thread). The game's idle loop enables interrupts once and then
  * spins, so this stays here until a thread is ready and finishes what is under way one kind at a
  * time in a fixed order: the GPU's work already queued and its results, then the commands still in
@@ -344,7 +352,9 @@ static void det_idle(Cpu* c) {
             timespec_get(&ts, TIME_UTC);
             ts.tv_nsec += 2000000;
             if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            sched_set_guest_idle(1);
             cnd_timedwait(&g_irq_cv, &g_irq_lock, &ts);
+            sched_set_guest_idle(0);
         }
         mtx_unlock(&g_irq_lock);
     }
@@ -389,7 +399,9 @@ void sched_interrupts_enabled(Cpu* c) {
             timespec_get(&ts, TIME_UTC);
             ts.tv_nsec += 2000000;
             if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            sched_set_guest_idle(1);
             cnd_timedwait(&g_irq_cv, &g_irq_lock, &ts);
+            sched_set_guest_idle(0);
         }
         mtx_unlock(&g_irq_lock);
         uint64_t d = rt_ticks() - t_idle;
@@ -453,6 +465,9 @@ static int dec_main(void* arg) {
     (void)arg;
     rt_thread_pin(2);
     rt_thread_name("dec");
+    /* above the GP thread on core 2 (as the ai thread, dsp.c): alarms on time; it waits on its condition variable
+     * between deadlines and only raises an interrupt when one is due */
+    rt_thread_raise_priority();
     mtx_lock(&g_dec_lock);
     for (;;) {
         if (g_dec_deadline == INT64_MAX) { cnd_wait(&g_dec_cv, &g_dec_lock); continue; }

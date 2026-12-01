@@ -109,7 +109,8 @@ static int ax_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);  /* the Switch's render-thread core (the game has core 0, the GP thread core 2) */
     rt_thread_name("ax");
-    /* above the render thread: Horizon does not time-slice equal priorities, and a render frame (30+ ms
+    /* above the render thread: a thread of equal priority that wakes waits until the running one blocks or the
+     * kernel rotates the priority-59 queue (every 10 ms on cores 0-2, far too late for 5 ms mixes), and a render frame (30+ ms
      * at stock clocks) kept mixes waiting past their 5 ms deadline (hardware test 27: ~10% of audio
      * frames dropped in races, crackling) */
     rt_thread_raise_priority();
@@ -236,14 +237,20 @@ static int ai_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
     rt_thread_name("ai");
+    /* one step above the GP thread on core 2: equal priorities are only rotated every 10 ms (the kernel's priority-59
+     * queue on cores 0-2), far too late for 5 ms audio blocks, and since speed test 2
+     * the GP thread rarely blocks, so the audio clock ran late (AX frames fell from about 192 to 140-156 a second of
+     * the 200 needed). This thread only sleeps between short bursts (one DMA block's interrupt) */
+    rt_thread_raise_priority();
     uint64_t next = rt_ticks();
     for (;;) {
-        if (!atomic_load(&g_ai_dma_on)) {
+        uint32_t bytes = *(volatile uint32_t*)&g_ai_blocks * 32;
+        if (!atomic_load(&g_ai_dma_on) || !bytes) {  /* no DMA, or a zero-length block (next would not move: a busy
+                                                      * loop above the GP thread) */
             platform_sleep_ns(1000000);
             next = rt_ticks();
             continue;
         }
-        uint32_t bytes = g_ai_blocks * 32;
         /* 32 kHz, 16-bit stereo: 128000 bytes/s = 40500000 ticks per 128000 bytes */
         next += (uint64_t)bytes * 40500000 / 128000;
         if ((int64_t)(rt_ticks() - next) > 40500000 / 2) {  /* half a second behind (sleep): resync */

@@ -239,90 +239,280 @@ unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max) {
  * the wake for correctness: a helper left asleep looks again after its 2 ms timed wait, and gx_decode_sync runs every
  * job not yet taken on the GP thread itself before anything reads the vertices. */
 #define DJ_WAKE_BATCH 16
-static DecJob* g_dj;
-static uint8_t* g_dj_bytes;
+/* helper0 (core 0, the game thread's core, the same priority 0x3B): it works only while the game thread waits for
+ * an interrupt with nothing to run (sched.c's "guest idle"), and gives the core back often. A thread of equal
+ * priority that wakes does not take the core from a running one at once: the kernel (Atmosphere's mesosphere) only
+ * rotates the priority-59 (0x3B) queue of cores 0-2 every 10 ms. So a game thread woken by an interrupt waits until
+ * helper0 yields, which it does between jobs once it has run HELPER0_SLICE_US since its last yield, and it claims
+ * only jobs of at most HELPER0_MAX_VERTS vertices (at about 0.2-0.4 us a vertex on the Switch's stock clock, under
+ * 50 us). The 10 ms rotation can still hand core 0 to the game thread in the middle of one of helper0's jobs, for
+ * up to 10 ms; the GP thread then takes that job over (gx_decode_sync, below) instead of waiting. */
+#define HELPER0_SLICE_US 50
+#define HELPER0_MAX_VERTS 128
+#define HELPER0_TAKEOVER_US 100
+/* The job pool comes in two halves, used by turns: each sync (gx_decode_sync) moves to the next generation, and
+ * generation g uses half g & 1. The claim counter g_dj_next carries the generation in its high 32 bits, so a claim
+ * read before a sync can never succeed after it. helper0 announces the generation it works in (g_dj_h0_gen) before
+ * it claims, and the GP thread never starts to reuse a half while helper0 is still inside a job of that half (two
+ * syncs earlier; see gx_decode_sync). So whatever helper0 is still reading (the job, its stream bytes, its plan copy)
+ * stays unchanged until it has left, even after the GP took its job over.
+ *
+ * helper0's jobs, one state each (g_dj_st): claimed by helper0 (DJ_H0), taken over by the GP thread (DJ_TAKEN),
+ * being copied out by helper0 (DJ_COMMIT), finished (DJ_FIN). helper0 decodes into a buffer of its own, then
+ * moves DJ_H0 -> DJ_COMMIT by compare-and-swap, copies the vertices into the frame and counts the job finished; the
+ * GP thread moves DJ_H0 -> DJ_TAKEN by compare-and-swap, decodes the job itself into the frame (the same plan and
+ * bytes: the same vertices) and counts it finished. Only one of the two swaps succeeds, so the job is written into
+ * the frame and counted (g_dj_done) exactly once; a helper0 that lost throws its own decode away and never touches the
+ * frame. A job in DJ_COMMIT is waited for (a copy of 14 KB at most). The frame's vertex arrays are therefore never
+ * written by helper0 after the GP thread has gone past the sync: nothing it grows, submits or resets can be hit. */
+enum { DJ_NONE, DJ_H0, DJ_TAKEN, DJ_COMMIT, DJ_FIN };
+static DecJob* g_dj[2];
+static uint8_t* g_dj_bytes[2];
+static FastPlan* g_dj_plans[2];
+static _Atomic uint8_t* g_dj_st[2];                /* helper0 job states (DJ_*), per half */
 static uint32_t g_dj_used;                         /* stream bytes queued (GP thread) */
-static FastPlan* g_dj_plans;                       /* the queued jobs' plans (GP thread writes, before publishing) */
-static uint32_t g_dj_nplans, g_dj_epoch = 1;       /* copies made, and which sync they belong to (PlanEntry.pool_epoch) */
-static _Atomic uint32_t g_dj_pub, g_dj_next, g_dj_done;  /* jobs published, claimed, finished */
-static _Atomic int g_dj_sleeping;
+static uint32_t g_dj_nplans;                       /* plan copies made in this generation (GP thread) */
+static uint32_t g_dj_gen = 1;                      /* the generation being filled (GP thread; PlanEntry.pool_epoch; never 0) */
+static _Atomic uint32_t g_dj_pub, g_dj_done;       /* jobs published, finished (this generation) */
+static _Atomic uint64_t g_dj_next = (uint64_t)1 << 32;  /* generation << 32 | jobs claimed */
+static _Atomic uint32_t g_dj_h0_gen;               /* the generation helper0 works in (0: none) */
+/* the two helpers: [0] helper0 on core 0 (only while the guest idles), [1] helper1 on core 1 (the render thread's).
+ * Each sleeps on its own condition variable, under the one lock; sleeping[h] is set under the lock before the
+ * helper looks for work one last time and waits, and cleared by whoever wakes it (the GP thread, under the lock)
+ * or by the helper itself after the wait, so each sleeper gets one wake per batch. */
+static _Atomic int g_dj_sleeping[2];
 static mtx_t g_dj_lock;
-static cnd_t g_dj_cv;
+static cnd_t g_dj_cv[2];
 static int g_dj_on = -1;
-static _Atomic uint64_t g_dj_helper_ticks;         /* decode time on the helper ([perf]) */
-static _Atomic uint64_t g_dj_helper_all;           /* the same, never reset ([pace] GP lines) */
+static int g_dj_h0_on;                             /* helper0 runs (SR_HELPER0=0: not started) */
+static _Atomic uint64_t g_dj_helper_ticks;         /* decode time on the helpers ([perf]) */
+static _Atomic uint64_t g_dj_helper_all;           /* the same, never reset ([pace] GP lines, [slow]) */
+/* jobs and vertices decoded, never reset: [0] helper0, [1] helper1 (atomics: their own thread writes, others read);
+ * the GP thread's (inline decodes and the jobs it ran itself) below; helper0's decode time; helper0's longest run
+ * between two yields (us), kept for the slow-second lines and for the [perf] lines separately (each takes and
+ * resets its own); the jobs the GP thread took over from helper0, and its waits for helper0 to leave a half
+ * (ticks) */
+static _Atomic uint64_t g_dj_hjobs[2], g_dj_hverts[2], g_dj_h0_ticks;
+static uint64_t g_gp_jobs_all, g_gp_verts_all, g_dj_takeovers_all, g_dj_guard_ticks_all;
+static _Atomic uint64_t g_dj_h0_run_max_sec, g_dj_h0_run_max_perf;
+int sched_guest_idle(void);  /* sched.c */
 /* the GP side's parts of vertex work (ticks, never reset; GP thread): per-draw setup (plan lookup or creation,
  * format slot, queueing with its stream copy), decoding on the GP thread (inline, and jobs it ran itself in
  * gx_decode_sync), waiting for the helper's job in progress (g_decwait_all), HUD placement (wide_place,
  * wide_anchor); and the time inside gx_decode_sync (so a sync inside a draw is not counted twice) */
 static uint64_t g_vsetup_all, g_vdec_gp_all, g_hud_all, g_sync_all;
-/* of the per-draw setup (inside g_vsetup_all, reported as a part of it, never added to it): waking the helper,
- * from before its lock to after the unlock, and of that the wait for the lock (ticks); and the wakes */
+/* of the per-draw setup (inside g_vsetup_all, reported as a part of it, never added to it): waking the helpers,
+ * from before the lock to after the unlock, and of that the wait for the lock (ticks); and the wakes */
 static uint64_t g_wake_all, g_wake_lock_all, g_wakes_all;
 static PlanCache g_plans;                           /* GP thread (hits and misses read by any thread, relaxed) */
 
-static int dj_run_one(int helper) {
-    uint32_t i = atomic_load_explicit(&g_dj_next, memory_order_relaxed);
-    do {
+/* claim the next job of the current generation. max_verts: only if it has at most that many vertices (helper0), 0 =
+ * any. want_gen: only in that generation (helper0, which announced it), 0 = the current one. 1 and the job's index and
+ * generation, or 0 */
+static int dj_claim(uint32_t max_verts, uint32_t want_gen, uint32_t* idx, uint32_t* gen) {
+    uint64_t v = atomic_load_explicit(&g_dj_next, memory_order_acquire);
+    for (;;) {
+        uint32_t g = (uint32_t)(v >> 32), i = (uint32_t)v;
+        if (want_gen && g != want_gen) return 0;
+        /* the GP thread stores pub = 0 before it moves g_dj_next to a new generation: pub read after v is never an
+         * older generation's */
         if (i >= atomic_load_explicit(&g_dj_pub, memory_order_acquire)) return 0;
-    } while (!atomic_compare_exchange_weak_explicit(&g_dj_next, &i, i + 1, memory_order_acq_rel, memory_order_relaxed));
-    uint64_t t = rt_ticks();
-    const DecJob* j = &g_dj[i];
-    decode_run(g_dj_bytes + j->src, j->fp, j->out, j->count);
-    uint64_t d = rt_ticks() - t;
-    if (helper) {
+        if (max_verts && g_dj[g & 1][i].count > max_verts) return 0;  /* published: its fields are written */
+        if (atomic_compare_exchange_weak_explicit(&g_dj_next, &v, v + 1, memory_order_acq_rel, memory_order_acquire)) {
+            *idx = i;
+            *gen = g;
+            return 1;
+        }
+    }
+}
+
+static void dj_count(int who, const DecJob* j, uint64_t d) {
+    if (who >= 0) {
         atomic_fetch_add_explicit(&g_dj_helper_ticks, d, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_dj_helper_all, d, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_vfmt[j->fmt].helper_ticks, d, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_dj_hjobs[who], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_dj_hverts[who], j->count, memory_order_relaxed);
+        if (who == 0) atomic_fetch_add_explicit(&g_dj_h0_ticks, d, memory_order_relaxed);
     } else {
         g_vfmt[j->fmt].gp_ticks += d;  /* the GP thread itself (gx_decode_sync) */
+        g_gp_jobs_all++;
+        g_gp_verts_all += j->count;
     }
+}
+
+/* claim and run the next job (the GP thread: who -1, helper1: 1) straight into the frame */
+static int dj_run_one(int who) {
+    uint32_t i, g;
+    if (!dj_claim(0, 0, &i, &g)) return 0;
+    uint64_t t = rt_ticks();
+    const DecJob* j = &g_dj[g & 1][i];
+    decode_run(g_dj_bytes[g & 1] + j->src, j->fp, j->out, j->count);
+    dj_count(who, j, rt_ticks() - t);
     atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
     return 1;
 }
 
-static int dj_thread(void* arg) {
+/* helper0: claim and run one small job of the current generation, through its own buffer (see DJ_* above) */
+static int dj_run_h0(void) {
+    static _Alignas(16) uint8_t scratch[HELPER0_MAX_VERTS * GX_VSTRIDE_FULL];
+    uint32_t g = (uint32_t)(atomic_load(&g_dj_next) >> 32);
+    atomic_store(&g_dj_h0_gen, g);  /* announced before the claim, and the generation looked at again after it
+                                     * (seq_cst both here and in gx_decode_sync: one of the two sees the other) */
+    uint32_t i, gg;
+    int got = (uint32_t)(atomic_load(&g_dj_next) >> 32) == g && dj_claim(HELPER0_MAX_VERTS, g, &i, &gg);
+    if (got) {
+        atomic_store_explicit(&g_dj_st[g & 1][i], DJ_H0, memory_order_release);
+        uint64_t t = rt_ticks();
+        const DecJob* j = &g_dj[g & 1][i];
+        decode_run(g_dj_bytes[g & 1] + j->src, j->fp, scratch, j->count);
+        uint8_t want = DJ_H0;
+        if (atomic_compare_exchange_strong(&g_dj_st[g & 1][i], &want, DJ_COMMIT)) {
+            memcpy(j->out, scratch, (size_t)j->count * j->fp->stride);
+            atomic_store_explicit(&g_dj_st[g & 1][i], DJ_FIN, memory_order_release);
+            dj_count(0, j, rt_ticks() - t);
+            atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
+        }  /* else the GP thread took it over: its decode stands, this one is dropped */
+    }
+    atomic_store(&g_dj_h0_gen, 0);  /* left the generation's half */
+    return got;
+}
+
+/* a job this helper may claim waits at the head of the queue (h 0: helper0, a small one, and only while the guest
+ * idles) */
+static int dj_claimable(int h) {
+    uint64_t v = atomic_load(&g_dj_next);
+    uint32_t g = (uint32_t)(v >> 32), i = (uint32_t)v;
+    if (i >= atomic_load(&g_dj_pub)) return 0;
+    return h == 1 || (sched_guest_idle() && g_dj[g & 1][i].count <= HELPER0_MAX_VERTS);
+}
+
+/* a helper's wait: 2 ms at most; `h` its index */
+static void dj_sleep(int h) {
+    mtx_lock(&g_dj_lock);
+    atomic_store(&g_dj_sleeping[h], 1);
+    /* the last look under the lock: the GP thread publishes, then looks at sleeping[h] (seq_cst both sides), so
+     * either it sees the flag and signals under the lock, or this sees the job */
+    int work = dj_claimable(h);
+    if (!work) {
+        struct timespec ts;
+        timespec_get(&ts, TIME_UTC);
+        ts.tv_nsec += 2000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        cnd_timedwait(&g_dj_cv[h], &g_dj_lock, &ts);
+    }
+    atomic_store(&g_dj_sleeping[h], 0);
+    mtx_unlock(&g_dj_lock);
+    if (work && h == 0) rt_thread_yield();  /* helper0 never loops without giving the core a chance */
+}
+
+static void h0_note_run(uint64_t ticks) {  /* helper0: one run between two yields */
+    uint64_t us = ticks * 1000000 / 40500000;
+    if (us > atomic_load_explicit(&g_dj_h0_run_max_sec, memory_order_relaxed))
+        atomic_store_explicit(&g_dj_h0_run_max_sec, us, memory_order_relaxed);
+    if (us > atomic_load_explicit(&g_dj_h0_run_max_perf, memory_order_relaxed))
+        atomic_store_explicit(&g_dj_h0_run_max_perf, us, memory_order_relaxed);
+}
+
+static int dj_thread(void* arg) {  /* helper1: core 1 */
     (void)arg;
     rt_thread_pin(1);
-    rt_thread_name("helper");
+    rt_thread_name("helper1");
     rt_thread_lower_priority();
     for (;;) {
         if (dj_run_one(1)) continue;
-        mtx_lock(&g_dj_lock);
-        atomic_store(&g_dj_sleeping, 1);
-        if (atomic_load(&g_dj_next) >= atomic_load(&g_dj_pub)) {
-            struct timespec ts;
-            timespec_get(&ts, TIME_UTC);
-            ts.tv_nsec += 2000000;
-            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-            cnd_timedwait(&g_dj_cv, &g_dj_lock, &ts);
-        }
-        atomic_store(&g_dj_sleeping, 0);
-        mtx_unlock(&g_dj_lock);
+        dj_sleep(1);
     }
     return 0;
 }
 
-/* every queued draw decoded (GP thread): the ones not started here, then wait for the helper's */
+static int dj_thread0(void* arg) {  /* helper0: core 0, only while the guest idles (see HELPER0_SLICE_US) */
+    (void)arg;
+    rt_thread_pin(0);
+    rt_thread_name("helper0");
+    rt_thread_lower_priority();  /* the Switch: stays at 0x3B, the game thread's (the lowest allowed); lower elsewhere */
+    const uint64_t slice = 40500000ull * HELPER0_SLICE_US / 1000000;
+    for (;;) {
+        uint64_t run0 = rt_ticks();
+        int did = 0;
+        /* jobs while the guest idles; the flag is looked at before every claim, and the core is given back
+         * (rt_thread_yield: a ready thread of this priority on core 0, such as the game thread woken by an
+         * interrupt, runs first; none ready: it returns at once) whenever a slice has been used */
+        while (sched_guest_idle()) {
+            if (!dj_run_h0()) break;
+            did = 1;
+            uint64_t now = rt_ticks();
+            if (now - run0 >= slice) {
+                h0_note_run(now - run0);
+                rt_thread_yield();
+                run0 = rt_ticks();
+            }
+        }
+        if (did) {
+            h0_note_run(rt_ticks() - run0);
+            rt_thread_yield();  /* the game thread may be waiting for the core: it goes first */
+        }
+        dj_sleep(0);  /* returns at once (after a yield) when a job it may take waits */
+    }
+    return 0;
+}
+
+/* GP thread: helper0's jobs of this generation that it has claimed and not finished are decoded here instead */
+static unsigned dj_takeover(uint32_t gen, uint32_t pub) {
+    unsigned n = 0;
+    for (uint32_t i = 0; i < pub; i++) {
+        uint8_t want = DJ_H0;
+        if (atomic_load_explicit(&g_dj_st[gen & 1][i], memory_order_relaxed) != DJ_H0 ||
+            !atomic_compare_exchange_strong(&g_dj_st[gen & 1][i], &want, DJ_TAKEN))
+            continue;
+        const DecJob* j = &g_dj[gen & 1][i];
+        uint64_t t = rt_ticks();
+        decode_run(g_dj_bytes[gen & 1] + j->src, j->fp, j->out, j->count);
+        dj_count(-1, j, rt_ticks() - t);
+        atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
+        n++;
+    }
+    return n;
+}
+
+/* every queued draw decoded (GP thread): the ones not started here, then wait for the helpers' jobs in progress. A
+ * job helper0 claimed and has not finished after HELPER0_TAKEOVER_US (the kernel's 10 ms rotation gave core 0 to
+ * the game thread in the middle of it) is decoded here instead. Then the next generation, in the other half of the
+ * pool; before it the half it will reuse must be free of helper0 (only if helper0 has been inside one job since two
+ * syncs ago: a rare wait, counted). */
 void gx_decode_sync(void) {
     uint32_t pub = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
     if (!pub) return;
     uint64_t t = rt_ticks();
-    while (dj_run_one(0)) {}
-    uint64_t tw = rt_ticks();
-    while (atomic_load_explicit(&g_dj_done, memory_order_acquire) != pub) {}  /* the helper's one job in progress: short */
+    while (dj_run_one(-1)) {}
+    uint64_t tw = rt_ticks(), scan = tw;
+    const uint64_t tko = 40500000ull * HELPER0_TAKEOVER_US / 1000000;
+    while (atomic_load_explicit(&g_dj_done, memory_order_acquire) != pub) {  /* the helpers' jobs in progress: short */
+        if (g_dj_h0_on && rt_ticks() - scan >= tko) {
+            g_dj_takeovers_all += dj_takeover(g_dj_gen, pub);
+            scan = rt_ticks();
+        }
+    }
     uint64_t te = rt_ticks();
     g_decode_ticks += te - t;
     g_decode_all += te - t;
     g_vdec_gp_all += tw - t;
     g_decwait_all += te - tw;
     g_sync_all += te - t;
+    uint32_t ng = g_dj_gen + 1;
+    if (!ng) ng = 2;  /* never 0 (PlanEntry.pool_epoch), and the same half as by +1 */
     atomic_store(&g_dj_pub, 0);
-    atomic_store(&g_dj_next, 0);
     atomic_store(&g_dj_done, 0);
+    atomic_store(&g_dj_next, (uint64_t)ng << 32);  /* seq_cst: before the look at helper0's generation below */
+    uint32_t a = atomic_load(&g_dj_h0_gen);
+    if (a && a != ng && !((a ^ ng) & 1)) {  /* helper0 is still inside a job of the half ng reuses */
+        uint64_t tg = rt_ticks();
+        while ((a = atomic_load(&g_dj_h0_gen)) && a != ng && !((a ^ ng) & 1)) {}
+        g_dj_guard_ticks_all += rt_ticks() - tg;
+    }
+    g_dj_gen = ng;
     g_dj_used = 0;
-    g_dj_nplans = 0;  /* no job refers to a plan copy any more */
-    if (++g_dj_epoch == 0) g_dj_epoch = 1;  /* 0 means no copy (PlanEntry.pool_epoch) */
+    g_dj_nplans = 0;  /* no job of this generation refers to a plan copy yet */
 }
 
 static int dj_enabled(void) {
@@ -330,60 +520,95 @@ static int dj_enabled(void) {
         const char* e = getenv("SR_DECODE_HELPER");
         g_dj_on = gx_async() && !(e && atoi(e) == 0);
         if (g_dj_on) {
-            g_dj = malloc(sizeof(DecJob) * DJ_MAX);
-            g_dj_bytes = malloc(DJ_BYTES);
-            g_dj_plans = malloc(sizeof(FastPlan) * DJ_PLANS);
-            if (!g_dj || !g_dj_bytes || !g_dj_plans) rt_fatal("out of memory (decode helper)");
+            for (int h = 0; h < 2; h++) {
+                g_dj[h] = malloc(sizeof(DecJob) * DJ_MAX);
+                g_dj_bytes[h] = malloc(DJ_BYTES);
+                g_dj_plans[h] = malloc(sizeof(FastPlan) * DJ_PLANS);
+                g_dj_st[h] = calloc(DJ_MAX, sizeof(_Atomic uint8_t));
+                if (!g_dj[h] || !g_dj_bytes[h] || !g_dj_plans[h] || !g_dj_st[h]) rt_fatal("out of memory (decode helper)");
+            }
             mtx_init(&g_dj_lock, mtx_plain);
-            cnd_init(&g_dj_cv);
+            cnd_init(&g_dj_cv[0]);
+            cnd_init(&g_dj_cv[1]);
             rt_thread_start(dj_thread, NULL);
+            const char* e0 = getenv("SR_HELPER0");
+            g_dj_h0_on = !(e0 && atoi(e0) == 0);
+            if (g_dj_h0_on) rt_thread_start(dj_thread0, NULL);
         }
-        rt_log("[gx] vertex decode helper thread %s", g_dj_on ? "on" : "off");
+        rt_log("[gx] vertex decode helper threads %s%s", g_dj_on ? "on: helper1 (core 1)" : "off",
+               !g_dj_on ? "" : g_dj_h0_on ? ", helper0 (core 0, while the game idles)" : "; helper0 off (SR_HELPER0=0)");
     }
     return g_dj_on;
+}
+
+/* GP thread, after publishing a job: wake a sleeping helper once a batch waits; helper0 only while the guest idles */
+static void dj_wake(uint32_t queued) {
+    if (queued < DJ_WAKE_BATCH) return;
+    int w1 = atomic_load(&g_dj_sleeping[1]);
+    int w0 = g_dj_h0_on && atomic_load(&g_dj_sleeping[0]) && sched_guest_idle();
+    if (!w1 && !w0) return;
+    uint64_t t0 = rt_ticks();
+    mtx_lock(&g_dj_lock);
+    uint64_t t1 = rt_ticks();
+    /* woken: no second wake while it has not run yet (it clears its flag itself too, under the lock, when it wakes,
+     * and sets it again only under the lock, before it waits) */
+    for (int h = 0; h < 2; h++) {
+        if (!(h ? w1 : w0) || !atomic_load(&g_dj_sleeping[h])) continue;
+        cnd_signal(&g_dj_cv[h]);
+        atomic_store(&g_dj_sleeping[h], 0);
+        g_wakes_all++;
+    }
+    mtx_unlock(&g_dj_lock);
+    uint64_t t2 = rt_ticks();
+    g_wake_all += t2 - t0;
+    g_wake_lock_all += t1 - t0;
 }
 
 /* queue a draw's decode; 0 when it must be decoded here (no room, or the helper is off) */
 static int dj_queue(PlanEntry* pe, uint8_t* out, uint32_t count, const uint8_t* vertices, uint32_t bytes, uint32_t fmt) {
     if (!dj_enabled() || bytes > DJ_BYTES / 4) return 0;
     uint32_t n = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
-    int need_plan = pe->pool_epoch != g_dj_epoch;
+    int need_plan = pe->pool_epoch != g_dj_gen;
     if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES || (need_plan && g_dj_nplans >= DJ_PLANS)) {
         gx_decode_sync();
         n = 0;
         need_plan = 1;
     }
+    const int h = (int)(g_dj_gen & 1);
     if (need_plan) {  /* this plan's copy for the jobs until the next sync (the table entry may be replaced) */
-        g_dj_plans[g_dj_nplans] = pe->fp;
+        g_dj_plans[h][g_dj_nplans] = pe->fp;
         pe->pool = g_dj_nplans++;
-        pe->pool_epoch = g_dj_epoch;
+        pe->pool_epoch = g_dj_gen;
     }
-    DecJob* j = &g_dj[n];
-    j->fp = &g_dj_plans[pe->pool];
+    DecJob* j = &g_dj[h][n];
+    j->fp = &g_dj_plans[h][pe->pool];
     j->out = out;
     j->count = count;
     j->fmt = fmt;
     j->src = g_dj_used;
-    memcpy(g_dj_bytes + g_dj_used, vertices, bytes);
+    atomic_store_explicit(&g_dj_st[h][n], DJ_NONE, memory_order_relaxed);
+    memcpy(g_dj_bytes[h] + g_dj_used, vertices, bytes);
     g_dj_used += (bytes + 7) & ~7u;
-    atomic_store_explicit(&g_dj_pub, n + 1, memory_order_release);
-    if (atomic_load_explicit(&g_dj_sleeping, memory_order_acquire) &&
-        n + 1 - atomic_load_explicit(&g_dj_next, memory_order_relaxed) >= DJ_WAKE_BATCH) {
-        uint64_t t0 = rt_ticks();
-        mtx_lock(&g_dj_lock);
-        uint64_t t1 = rt_ticks();
-        cnd_signal(&g_dj_cv);
-        /* woken: no second wake while it has not run yet (it clears the flag itself too, under the lock, when it
-         * wakes, and sets it again only under the lock, before it waits) */
-        atomic_store(&g_dj_sleeping, 0);
-        mtx_unlock(&g_dj_lock);
-        uint64_t t2 = rt_ticks();
-        g_wake_all += t2 - t0;
-        g_wake_lock_all += t1 - t0;
-        g_wakes_all++;
-    }
+    atomic_store(&g_dj_pub, n + 1);  /* seq_cst: ordered before the look at the sleeping flags (dj_sleep) */
+    dj_wake(n + 1 - (uint32_t)atomic_load_explicit(&g_dj_next, memory_order_relaxed));
     return 1;
 }
+
+/* the decode split, running totals (any thread): jobs and vertices by the GP thread, helper1, helper0; helper0's
+ * decode ticks; the jobs the GP thread took over from helper0 and its waits for helper0 to leave a half (ticks) */
+void gx_decode_split(uint64_t jobs[3], uint64_t verts[3], uint64_t* h0_ticks, uint64_t* takeovers, uint64_t* guard_ticks) {
+    jobs[0] = __atomic_load_n(&g_gp_jobs_all, __ATOMIC_RELAXED);
+    verts[0] = __atomic_load_n(&g_gp_verts_all, __ATOMIC_RELAXED);
+    for (int h = 0; h < 2; h++) {
+        jobs[2 - h] = atomic_load_explicit(&g_dj_hjobs[h], memory_order_relaxed);
+        verts[2 - h] = atomic_load_explicit(&g_dj_hverts[h], memory_order_relaxed);
+    }
+    *h0_ticks = atomic_load_explicit(&g_dj_h0_ticks, memory_order_relaxed);
+    *takeovers = __atomic_load_n(&g_dj_takeovers_all, __ATOMIC_RELAXED);
+    *guard_ticks = __atomic_load_n(&g_dj_guard_ticks_all, __ATOMIC_RELAXED);
+}
+/* helper0's longest run between two yields (us) since the last call: for the slow-second lines (once a second) */
+uint64_t gx_helper0_run_max_take(void) { return atomic_exchange(&g_dj_h0_run_max_sec, 0); }
 
 /* the texture bound to `map` for this draw (timed for [perf] and [hitch]) */
 static void lookup_map(GxCmd* c, int map) {
@@ -594,6 +819,34 @@ static int g_nwproj;
 static unsigned long long g_wide_draws[6];  /* [wide] line: draws centred, stretched, follow, 3D in HUD left, world 2D,
                                             * menu screen panels */
 static int g_hudlog = -1;         /* SR_HUDLOG=0: no [hud] lines */
+
+/* the graphics benchmark (bench.c): the GP side's 16:9 placement state (set by the marks in the stream, kept across
+ * frames) saved with a recording's start state and put back before each replay pass */
+#define GX_BENCH_EXTRA 1024
+size_t gx_render_bench_state(uint8_t* out, size_t cap) {
+    size_t n = sizeof g_wctx + sizeof g_ss_mtx + sizeof g_nss + sizeof g_wproj + sizeof g_nwproj + sizeof g_split_seen;
+    _Static_assert(sizeof g_wctx + sizeof g_ss_mtx + sizeof g_nss + sizeof g_wproj + sizeof g_nwproj + sizeof g_split_seen
+                       <= GX_BENCH_EXTRA, "the GP side's extra state fits the benchmark's room for it");
+    if (cap < n) return 0;
+    uint8_t* o = out;
+    memcpy(o, &g_wctx, sizeof g_wctx); o += sizeof g_wctx;
+    memcpy(o, g_ss_mtx, sizeof g_ss_mtx); o += sizeof g_ss_mtx;
+    memcpy(o, &g_nss, sizeof g_nss); o += sizeof g_nss;
+    memcpy(o, g_wproj, sizeof g_wproj); o += sizeof g_wproj;
+    memcpy(o, &g_nwproj, sizeof g_nwproj); o += sizeof g_nwproj;
+    memcpy(o, &g_split_seen, sizeof g_split_seen);
+    return n;
+}
+void gx_render_bench_state_set(const uint8_t* in) {
+    const uint8_t* q = in;
+    memcpy(&g_wctx, q, sizeof g_wctx); q += sizeof g_wctx;
+    memcpy(g_ss_mtx, q, sizeof g_ss_mtx); q += sizeof g_ss_mtx;
+    memcpy(&g_nss, q, sizeof g_nss); q += sizeof g_nss;
+    memcpy(g_wproj, q, sizeof g_wproj); q += sizeof g_wproj;
+    memcpy(&g_nwproj, q, sizeof g_nwproj); q += sizeof g_nwproj;
+    memcpy(&g_split_seen, q, sizeof g_split_seen);
+    g_state_dirty = 1;
+}
 
 static int wide_unit_tag(void);
 void gx_wide_mark(int kind, int place, int layer, uint32_t name, uint32_t unit) {  /* GP thread (gx_fifo.c) */
@@ -1028,6 +1281,8 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
             uint64_t t = rt_ticks();
             decode_run(vertices, &pe->fp, vout, count);
             tdec = rt_ticks() - t;
+            g_gp_jobs_all++;
+            g_gp_verts_all += count;
         }
     } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit (the compact vertex expanded) */
         static unsigned long long checked, bad;
@@ -1052,6 +1307,8 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
         if ((checked & ~0xFFFFFull) != ((checked - count) & ~0xFFFFFull))
             rt_log("[decodecheck] %llu vertices compared, %llu mismatches", checked, bad);
         tdec = rt_ticks() - t;
+        g_gp_jobs_all++;
+        g_gp_verts_all += count;
     }
     uint64_t th = rt_ticks();
     if (wkind) wide_place(f, v0ref, count, wkind);
@@ -1932,6 +2189,7 @@ static void efb_copy(uint32_t v) {
         g_frames++;
         gp_frame_stats();
         { void gx_dff_frame_end(unsigned frames); gx_dff_frame_end((unsigned)g_frames); }
+        { void bench_gp_frame_end(void); bench_gp_frame_end(); }  /* the graphics benchmark: a recording's frames */
         /* [hitch]: a presented frame that took over 50 ms, and what the game thread spent it on */
         {
             static uint64_t last, tex0, wait0, disc_t0, draw0, idle0;
@@ -2022,6 +2280,19 @@ static void efb_copy(uint32_t v) {
                            g_state_pushes / 120, (ph - ph0) / 120.0, (pm - pm0) / 120.0);
                     su0 = g_vsetup_all; dg0 = g_vdec_gp_all; dw0 = g_decwait_all; hu0 = g_hud_all; ph0 = ph; pm0 = pm;
                     wk0 = g_wake_all; wl0 = g_wake_lock_all; wn0 = g_wakes_all;
+                }
+                {   /* who decoded the vertices: the GP thread, helper1, helper0 (jobs = draws), per frame */
+                    static uint64_t j0[3], v0[3], h0t0, tk0, gd0;
+                    uint64_t j[3], v[3], h0t, tk, gd;
+                    gx_decode_split(j, v, &h0t, &tk, &gd);
+                    rt_log("[perf]   vertex decode split per frame: GP thread %.0f draws %.0f vertices, helper1 %.0f jobs %.0f vertices, "
+                           "helper0 %.0f jobs %.0f vertices (%.2f ms); helper0 longest run between yields %llu us; jobs taken over "
+                           "from helper0 %.2f, waiting for helper0 to leave the pool %.3f ms%s",
+                           (j[0] - j0[0]) / 120.0, (v[0] - v0[0]) / 120.0, (j[1] - j0[1]) / 120.0, (v[1] - v0[1]) / 120.0,
+                           (j[2] - j0[2]) / 120.0, (v[2] - v0[2]) / 120.0, (h0t - h0t0) * ms,
+                           (unsigned long long)atomic_exchange(&g_dj_h0_run_max_perf, 0), (tk - tk0) / 120.0, (gd - gd0) * ms,
+                           g_dj_h0_on ? "" : " (helper0 off)");
+                    memcpy(j0, j, sizeof j0); memcpy(v0, v, sizeof v0); h0t0 = h0t; tk0 = tk; gd0 = gd;
                 }
                 g_decode_ticks = g_state_ticks = 0;
                 g_state_pushes = 0;
@@ -2126,6 +2397,8 @@ void gx_perf_totals(PerfTotals* t) {
     t->gp_wake = LD(g_wake_all);
     t->gp_wake_lock = LD(g_wake_lock_all);
     t->gp_wakes = LD(g_wakes_all);
+    gx_decode_split(t->dec_jobs, t->dec_verts, &t->h0_ticks, &t->h0_takeovers, &t->h0_guard_ticks);
+    t->ax_frames = ax_list_count();
     t->plan_hits = LD(g_plans.hits);
     t->plan_misses = LD(g_plans.misses);
     uint64_t gx_ring_wait_total(void);

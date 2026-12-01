@@ -681,6 +681,7 @@ void platform_menu_pause_sync(int open) {
 const char* platform_save_path(void) { return getenv("SR_CARD") ? getenv("SR_CARD") : BASE_DIR "/saves/card_a.raw"; }
 const char* platform_settings_path(void) { return BASE_DIR "/settings.ini"; }
 const char* platform_mods_dir(void) { return BASE_DIR "/mods"; }
+const char* platform_bench_dir(void) { return BASE_DIR "/bench"; }
 
 uint64_t platform_now_ns(void) { return armTicksToNs(armGetSystemTick()); }  /* the CPU's tick counter */
 void platform_sleep_ns(uint64_t ns) { svcSleepThread((s64)ns); }
@@ -1130,6 +1131,9 @@ static PerfTotals perf_read(void) {
     return t;
 }
 
+static uint64_t g_h0_run_max_us;  /* helper0's longest run between yields in the last second (gx_render.c) */
+uint64_t gx_helper0_run_max_take(void);
+
 /* the one-line breakdown of a slow second (or the one after it) */
 static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed_ns, double now_s, int kind, uint64_t samples) {
     const double tk = 1.0 / 40500.0;  /* ticks -> ms */
@@ -1148,6 +1152,15 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     double helper = (b->gp_helper - a->gp_helper) * tk / gp, state = (b->gp_state - a->gp_state) * tk / gp;
     double vsetup = (b->gp_vsetup - a->gp_vsetup) * tk / gp, vdec = (b->gp_vdec - a->gp_vdec) * tk / gp;
     double hud = (b->gp_hud - a->gp_hud) * tk / gp;
+    /* the decode split per frame (GP thread, helper1, helper0) and audio frames per second */
+    double dj[3], dv[3];
+    for (int k = 0; k < 3; k++) {
+        dj[k] = (b->dec_jobs[k] - a->dec_jobs[k]) / gp;
+        dv[k] = (b->dec_verts[k] - a->dec_verts[k]) / gp;
+    }
+    double h0ms = (b->h0_ticks - a->h0_ticks) * tk / gp;
+    double tko = (b->h0_takeovers - a->h0_takeovers) / gp, guard = (b->h0_guard_ticks - a->h0_guard_ticks) * tk / gp;
+    double axps = elapsed_ns ? (b->ax_frames - a->ax_frames) * 1e9 / (double)elapsed_ns : 0;
     /* waking the decode helper: a part of the per-draw setup (shown inside it, not added to any total) */
     double wake = (b->gp_wake - a->gp_wake) * tk / gp, wlock = (b->gp_wake_lock - a->gp_wake_lock) * tk / gp;
     double wakes = (b->gp_wakes - a->gp_wakes) / gp;
@@ -1184,7 +1197,10 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     rt_log("[slow] %.0f s: %.1f fps shown%s, %llu profiler samples | game thread %.1f ms/frame work (of it waiting for "
            "the GP ring %.1f), guest idle %.1f (%.0f game frames) | GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f "
            "[per-draw setup %.2f (of it waking the helper %.3f ms, %.1f wakes, of it waiting for the lock %.3f), decoding on this thread %.2f, waiting for the helper %.2f, HUD placement %.2f; draw plans per frame "
-           "%.0f reused, %.0f made] + helper %.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f "
+           "%.0f reused, %.0f made] + helper %.1f (decode split: GP thread %.0f draws %.0f vertices, helper1 %.0f jobs %.0f vertices, "
+           "helper0 %.0f jobs %.0f vertices %.2f ms, helper0 longest run between yields %llu us, taken over from helper0 %.2f, "
+           "waiting for helper0 to leave the pool %.3f ms), state snapshots %.1f, texture "
+           "lookups %.1f; waiting for the render thread %.1f "
            "(%.0f frames) | render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f "
            "[vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms %.2f MB, register blocks and chunk tables "
            "%.2f ms (on the CPU %.2f) %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk tables], draw list %.1f "
@@ -1192,9 +1208,10 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
            "options %.1f, upscale / present %.1f | per frame %.0f GX draws, %.0f vertices, %.0f primitives, %.0f fragment "
            "shader runs, EFB copies %.1f (from depth %.1f), indirect-texture draws %.1f, Z-texture draws %.1f | this "
            "second %llu texture uploads (%llu KB), %llu textures decoded, disc %llu KB |%s, internal %.2fx, %s | floor %u, "
-           "area 0x%02X %s (%s) | largest of the parallel per-frame times: %s%s",
+           "area 0x%02X %s (%s) | audio %.0f AX frames/s | largest of the parallel per-frame times: %s%s",
            now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", (unsigned long long)samples, work, ring,
-           idle, flips, busy, parse, dec, vsetup, wake, wakes, wlock, vdec, decw, hud, phit, pmiss, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec,
+           idle, flips, busy, parse, dec, vsetup, wake, wakes, wlock, vdec, decw, hud, phit, pmiss, helper, dj[0], dv[0], dj[1], dv[1],
+           dj[2], dv[2], h0ms, (unsigned long long)g_h0_run_max_us, tko, guard, state, tex, gpwait, gpf, rbusy, rwait, rrec,
            rsetup, cms[RTC_VTX], cmb[RTC_VTX], cms[RTC_IDX], cmb[RTC_IDX], cms[RTC_XFI], cmb[RTC_XFI], cms[RTC_UBO], ubocpu, cmb[RTC_UBO],
            cother, nunis, nxtabs, rlist, rup, rov, rother, din, dout, gpu, part[0], part[1], part[2], part[3],
            (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,
@@ -1203,7 +1220,7 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
            (unsigned long long)((b->tex_upload_bytes - a->tex_upload_bytes) >> 10),
            (unsigned long long)(b->tex_decodes - a->tex_decodes), (unsigned long long)((b->disc_bytes - a->disc_bytes) >> 10),
            *clk ? clk + 1 : " clocks unknown", (double)settings_internal_scale(), settings_wide_k() > 1.0f ? "16:9" : "4:3",
-           b->floor, b->area, *an ? an : "no name known", *pso_area_episode(b->area) ? pso_area_episode(b->area) : "?",
+           b->floor, b->area, *an ? an : "no name known", *pso_area_episode(b->area) ? pso_area_episode(b->area) : "?", axps,
            names[lim], v[lim] > 33.4 ? " (over the 33.3 ms of a 30 fps frame)" : "");
 }
 
@@ -1223,6 +1240,7 @@ static void perf_second(void) {
     }
     uint64_t elapsed = now - g_pt_prev_ns;
     thr_second();
+    g_h0_run_max_us = gx_helper0_run_max_take();
     unsigned gen = rt_pause_generation();
     int skip = rt_pause_bits() != 0 || gen != g_ps_pause_gen || appletGetFocusState() != AppletFocusState_InFocus ||
                g_pt_prev.shown == 0;
@@ -1303,7 +1321,7 @@ static int prof_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
     rt_thread_name("profiler");
-    /* one step above the GP thread and the timers on core 2: Horizon does not time-slice equal priorities, so at
+    /* one step above the GP thread and the timers on core 2: equal priorities are only rotated every 10 ms, so at
      * 0x3B a busy GP thread kept the sampler waiting and its samples bunched where the GP thread was idle. Each
      * wake is a few microseconds; the samples actually taken are logged with each report. */
     rt_thread_raise_priority();
