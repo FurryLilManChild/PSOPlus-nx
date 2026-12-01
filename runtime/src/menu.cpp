@@ -714,6 +714,9 @@ void tab_controls() {
 #endif
 }
 
+/* the right stick scrolls the page (input thread writes, the menu reads; a plain int is enough) */
+static volatile int g_scroll_stick;
+
 /* the graphics benchmark (bench.c): record 4 seconds of the game's graphics here, replay them at the next start */
 void benchmark_rows() {
     heading("Graphics benchmark");
@@ -1177,8 +1180,6 @@ void overlay_shutdown(void) {
     g_ready = false;
 }
 
-/* the right stick scrolls the page (input thread writes, the menu reads; a plain int is enough) */
-static volatile int g_scroll_stick;
 void overlay_scroll_stick(int y) { g_scroll_stick = y; }
 
 int overlay_take_quit_request(void) {
