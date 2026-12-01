@@ -781,36 +781,11 @@ void benchmark_rows() {
 }
 
 void tab_system() {
-    heading("PSO Episode I and II Plus native port");
-    ImGui::Text("Version %s (build %s)", g_port_version, g_build_version);
+    /* what you do first (the benchmark, bug reports), the information after; every row reachable with the
+     * cursor or the right stick */
+    ImGui::Text("PSO Episode I and II Plus native port, version %s (build %s)", g_port_version, g_build_version);
     note("A fan-made native port built from your own disc. Not affiliated with SEGA or Nintendo.");
-#ifdef __SWITCH__
-    heading("Clocks now");
-    PlatformClockInfo ci;
-    platform_clock_info(&ci);
-    char line[128];
-    clocks_line(ci, line, sizeof line);
-    ImGui::TextUnformatted(line);
-    if (g_settings.cpu_clock) ImGui::Text("CPU setting: %d MHz (%s)", g_settings.cpu_clock, ci.overridden ? "in force" : "not set now");
-    else ImGui::TextUnformatted("CPU setting: stock (the system decides)");
-    if (ci.other_tool) warn("Clock is being set by another tool (sys-clk?).");
-#endif
-    heading("Online");
-    NetStatus ns;
-    net_status(&ns);
-    ImGui::Text("Server: %s", ns.server);
-    ImGui::Text("Then DNS: %s", ns.dns);
-    ImGui::Text("Connection: %s", ns.state);
-    if (ns.started && !ns.sockets_ok) warn("Network not available: online play will fail (see the log).");
-    note("The game connects to net_server in settings.ini (default psobb.dyndns.org, Schtserv; a name or an IPv4 "
-         "address). If that cannot be found: Schtserv's DNS 3.18.217.27, then 144.217.87.48. net_dns= (one address, "
-         "or two with a comma) asks only those DNS servers instead.");
-#ifdef __SWITCH__
-    note("Chat: while online, press the right stick to type a line with the system keyboard (ASCII letters, digits "
-         "and symbols); it is typed into the game and sent with Enter.");
-#endif
-    heading("Settings");
-    ImGui::Text("Saved in %s", platform_settings_path());
+    benchmark_rows();
     heading("Bug reports");
     if (ImGui::Button("Save screenshot")) {
         close_menu();
@@ -835,13 +810,40 @@ void tab_system() {
         note(msg);
     }
 #endif
-    benchmark_rows();
+#ifdef __SWITCH__
+    heading("Clocks now");
+    PlatformClockInfo ci;
+    platform_clock_info(&ci);
+    char line[128];
+    clocks_line(ci, line, sizeof line);
+    ImGui::TextUnformatted(line);
+    if (g_settings.cpu_clock) ImGui::Text("CPU setting: %d MHz (%s)", g_settings.cpu_clock, ci.overridden ? "in force" : "not set now");
+    else ImGui::TextUnformatted("CPU setting: stock (the system decides)");
+    if (ci.other_tool) warn("Clock is being set by another tool (sys-clk?).");
+#endif
+    heading("Online");
+    NetStatus ns;
+    net_status(&ns);
+    ImGui::Text("Server: %s", ns.server);
+    ImGui::Text("DNS: %s", ns.dns);
+    ImGui::Text("Connection: %s", ns.state);
+    if (ns.started && !ns.sockets_ok) warn("Network not available: online play will fail (see the log).");
+    note("To change the server: net_server (and net_dns) in settings.ini.");
+#ifdef __SWITCH__
+    note("Chat while online: press the right stick to type a line.");
+#endif
+    heading("Settings");
+    ImGui::Text("Saved in %s", platform_settings_path());
 }
 
 void quit_row() {
     const float w_close = ImGui::CalcTextSize("Close").x + 2 * ImGui::GetStyle().FramePadding.x;
     ImGui::PushStyleColor(ImGuiCol_Text, kNote);
+#ifdef __SWITCH__
+    ImGui::TextUnformatted("L / R: pages    Right stick: scroll    A: choose    B: close");
+#else
     ImGui::TextUnformatted("L / R: pages    A: choose    B: close");
+#endif
     ImGui::PopStyleColor();
 #ifdef __SWITCH__
     /* no Quit Game: games on the Switch are closed from the HOME menu */
@@ -905,6 +907,20 @@ void settings_window() {
                     /* the page ends one row above the window's bottom: the Close / Quit row */
                     ImGui::BeginChild("page", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() - 4), ImGuiChildFlags_NavFlattened);
                     tabs[i].draw();
+                    {
+                        /* right stick: scroll the page, faster the further it is pushed (a dead zone of 20
+                         * of 100); the cursor alone only scrolls onto buttons, not over long text */
+                        int y = g_scroll_stick;
+                        int a = y < 0 ? -y : y;
+                        if (a > 20) {
+                            float speed = (float)(a - 20) / 80.0f * 1400.0f;  /* pixels per second at full tilt */
+                            float d = speed * ImGui::GetIO().DeltaTime;
+                            float sy = ImGui::GetScrollY() + (y > 0 ? -d : d);
+                            if (sy < 0) sy = 0;
+                            if (sy > ImGui::GetScrollMaxY()) sy = ImGui::GetScrollMaxY();
+                            ImGui::SetScrollY(sy);
+                        }
+                    }
                     ImGui::EndChild();
                     ImGui::EndTabItem();
                 }
@@ -1160,6 +1176,10 @@ void overlay_shutdown(void) {
     if (g_ready) ImGui::DestroyContext();
     g_ready = false;
 }
+
+/* the right stick scrolls the page (input thread writes, the menu reads; a plain int is enough) */
+static volatile int g_scroll_stick;
+void overlay_scroll_stick(int y) { g_scroll_stick = y; }
 
 int overlay_take_quit_request(void) {
     int r = g_quit_request;

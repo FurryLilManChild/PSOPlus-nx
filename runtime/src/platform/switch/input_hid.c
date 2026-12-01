@@ -214,6 +214,7 @@ void input_pump(void) {
             }
     /* the settings menu (overlay.h) is driven by player 1; while it is open every port is neutral */
     ov |= input_script_menu();  /* SR_INPUT "M." steps (tests) */
+    overlay_scroll_stick((int)p[0].c_y - 0x80);  /* the right stick scrolls the menu's page */
     int menu = overlay_input(ov);
     void platform_menu_pause_sync(int open);  /* platform_switch.c: offline, the open menu pauses the game */
     platform_menu_pause_sync(overlay_menu_open());
