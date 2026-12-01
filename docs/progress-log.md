@@ -1,5 +1,15 @@
 # Progress log (newest first)
 
+## 2026-12-01: Release 1.2.0 (much faster Episode II, right stick camera, the port menu pauses offline)
+
+- Speed test 4 (37c5f64) on the console: the graphics benchmark replay of the VR Temple boss at stock clocks went
+  from 27.6 fps (GP thread 35.4 ms, render 21.2, GPU 25.1) with the off-screen skip off to 30.1 (GP 18.3, render
+  6.5, GPU 19.9) with it on; 817 of 1,520 display list calls skipped per frame. The picture looked the same in
+  every pass. A full VR Temple run including the boss held 30 fps at stock clocks.
+- Release build 8a22a2a: speed test 4 plus version 1.2.0; the graphics benchmark rows show only with SR_BENCH=1 in
+  env.txt (a development tool; its recordings are game data).
+- Version 1.2.0 (minor: new features and speed).
+
 ## 2026-12-01: Speed test 4: the teleporter freeze, the faster register blocks copy, skipping off-screen display lists, benchmark passes (test build, not yet run on the console)
 
 The four changes approved after speed test 3:
