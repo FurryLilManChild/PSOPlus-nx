@@ -60,7 +60,10 @@ other players do not wait).
 - **Display**: screen (4:3 original, or 16:9 widescreen: the game's cameras see more to the sides, nothing
   stretched; 4:3 is the default), HUD in 16:9 (screen edges, the default: status, party HP, lock-on window, action
   palette, radar and info popups move to the sides of the screen, while menus, shops and dialogue stay 4:3 in the
-  middle; or middle: the whole HUD 4:3 in the middle), resolution, field of view, sharpness (FSR 1), colour.
+  middle; or middle: the whole HUD 4:3 in the middle), resolution, field of view, sharpness (FSR 1), colour, and
+  **Skip off-screen models** (on by default in this test build; `skip_offscreen` in settings.ini): models wholly
+  outside the picture are not drawn at all, which saves time in busy areas. If something pops in at the edge of the
+  screen, turn it off to see whether this is the cause.
   Which window goes where is set in config/GPOE8P/hud_anchor.txt (built in; a copy beside settings.ini overrides it).
 - **Controls**: Right stick (see below), a button map for every GameCube button, and Reset to default. Holding
   Minus always opens the menu, whatever the map.
@@ -118,9 +121,16 @@ A way to measure the graphics side alone, on exactly the same work every time (p
    menu closes and the next 120 frames are recorded (the game may stutter while it records). The log says
    `[bench] recording done` when it is finished.
 2. Choose **Run graphics benchmark** (shown with the recording's size and date) and confirm. The game closes.
-3. Open the game again: instead of the game, the recording is played back four times (the first pass warms up,
-   the other three are measured) and the game closes again by itself. The timings are in that launch's log
-   (`[bench]` lines). The next launch starts the game as usual.
+3. Open the game again: instead of the game, the recording is played back four times and the game closes again
+   by itself. The timings are in that launch's log (`[bench]` lines, one per pass, each naming its settings). The
+   next launch starts the game as usual. The passes:
+   1. warm-up (not measured): skip off-screen models on
+   2. skip off-screen models off
+   3. skip off-screen models on
+   4. skip off-screen models on, with the vertex decode helpers woken for every 4 waiting draws instead of 16
+   All four use the faster copy of the register blocks (the one live play uses). The setting in the menu does not
+   change the passes. A recording always holds every model, whatever the setting, so the passes with the skip off and
+   on replay the same frames.
 
 The replay is never fed faster than 30 frames a second, so its fps figure only says whether 30 was held: the
 result is the time per frame of each part (the GP thread, the render thread, the graphics chip). It replays the

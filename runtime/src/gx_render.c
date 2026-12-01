@@ -239,6 +239,8 @@ unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max) {
  * the wake for correctness: a helper left asleep looks again after its 2 ms timed wait, and gx_decode_sync runs every
  * job not yet taken on the GP thread itself before anything reads the vertices. */
 #define DJ_WAKE_BATCH 16
+/* the batch now: DJ_WAKE_BATCH in live play; the graphics benchmark's replay tries another in one pass (bench.c) */
+volatile int g_dj_wake_batch = DJ_WAKE_BATCH;
 /* helper0 (core 0, the game thread's core, the same priority 0x3B): it works only while the game thread waits for
  * an interrupt with nothing to run (sched.c's "guest idle"), and gives the core back often. A thread of equal
  * priority that wakes does not take the core from a running one at once: the kernel (Atmosphere's mesosphere) only
@@ -543,7 +545,7 @@ static int dj_enabled(void) {
 
 /* GP thread, after publishing a job: wake a sleeping helper once a batch waits; helper0 only while the guest idles */
 static void dj_wake(uint32_t queued) {
-    if (queued < DJ_WAKE_BATCH) return;
+    if (queued < (uint32_t)g_dj_wake_batch) return;
     int w1 = atomic_load(&g_dj_sleeping[1]);
     int w0 = g_dj_h0_on && atomic_load(&g_dj_sleeping[0]) && sched_guest_idle();
     if (!w1 && !w0) return;
@@ -2300,6 +2302,18 @@ static void efb_copy(uint32_t v) {
                        g_feat_copies / 120.0, g_feat_copy_z / 120.0, g_feat_copy_fmts);
                 g_feat_ind = g_feat_fog = g_feat_ztex = g_feat_copies = g_feat_copy_z = 0;
                 g_feat_copy_fmts = 0;
+                {   /* the skip of display lists wholly outside the view (gx_fifo.c, gx_dlcull.h), per frame */
+                    void gx_dlcull_totals(uint64_t out[5]);
+                    int gx_dlcull_on(void);
+                    static uint64_t dl0[5];
+                    uint64_t dl[5];
+                    gx_dlcull_totals(dl);
+                    rt_log("[perf]   display lists per frame: %.1f called, %.1f skipped as off-screen (%.1f draws, %.0f vertices left "
+                           "out), %.2f boxes made (new or %u frames old); skip off-screen models %s",
+                           (dl[0] - dl0[0]) / 120.0, (dl[1] - dl0[1]) / 120.0, (dl[2] - dl0[2]) / 120.0, (dl[3] - dl0[3]) / 120.0,
+                           (dl[4] - dl0[4]) / 120.0, 30u, gx_dlcull_on() ? "on" : "off");
+                    memcpy(dl0, dl, sizeof dl0);
+                }
                 rt_log("[perf]   ms/frame: textures %.2f, render wait %.2f, disc %.2f, guest idle %.2f; timer late avg %.3f max %.3f ms",
                        g_tex_ticks * ms, g_wait_ticks * ms, (di_read_ticks() - disc0) * ms, idle * ms, late_avg * ms * 120,
                        late_max * ms * 120);
@@ -2415,6 +2429,26 @@ void gx_perf_totals(PerfTotals* t) {
     t->tex_decodes = n;
     t->tex_decode_bytes = b;
     t->disc_bytes = di_bytes_read();
+    void gx_dlcull_totals(uint64_t out[5]);
+    uint64_t dl[5];
+    gx_dlcull_totals(dl);
+    t->dl_calls = dl[0];
+    t->dl_skipped = dl[1];
+    t->dl_skip_draws = dl[2];
+    t->dl_skip_verts = dl[3];
+    t->dl_boxes = dl[4];
+}
+
+/* the GP frames so far (XFB copies; gx_fifo.c's skip of off-screen display lists ages its boxes by it) */
+unsigned long long gx_gp_frame_no(void) { return g_frames; }
+
+/* gx_fifo.c, before skipping a display list as off-screen: 1 when no 16:9 placement can move the list's draws on the
+ * GP side. In 16:9 a perspective draw outside the world context (WIDE_HUD, WIDE_FOLLOW_*, WIDE_OUTSIDE: the HUD the
+ * game draws through its perspective projection, speech bubbles, the radar's own camera) may be placed like 2D
+ * (draw_impl's wide_kind, gx.vert's GX_WIDE_HUD_PERSP), which moves it on screen: never skipped. */
+int gx_dlcull_view_ok(void) {
+    float k = g_frame ? g_frame->wide_k : settings_wide_k();
+    return !(k > 1.0f) || g_wctx.place == WIDE_WORLD;
 }
 
 /* GP thread (gx_fifo.c, our command GX_HOST_PICTURE): a picture the CPU made (movie_xfb.c, the opening

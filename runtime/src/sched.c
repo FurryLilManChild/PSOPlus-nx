@@ -248,22 +248,41 @@ static void deliver(Cpu* c) {
     atomic_store(&g_irq_running, 1);
     /* the profiler charges the time after the handlers to the interrupted code again */
     uint32_t prof_fn = g_ppc_cur_fn, prof_lr = g_ppc_cur_lr;
+    /* Each round: the native entries first, then the decrementer. A handler can block this host thread: the
+     * decrementer's DecrementerExceptionCallback ends in __OSReschedule, which may hand the CPU to another guest
+     * thread and park this one until its own thread runs again (and a native handler could do the same). So nothing
+     * is taken off the queue before it runs: each native entry is taken under the lock right before it runs, and
+     * RT_IRQ_NATIVE and the preempt flag stay set while entries remain, so a handler that blocks strands nothing: the
+     * guest thread that runs next delivers the rest at its own interrupt checks. The decrementer runs last (its bit is
+     * cleared only when it is taken). Speed test 4: the old order (decrementer first, then a whole batch of native
+     * entries taken off the queue beforehand) froze the teleporter in GXDrawDone: the batch held os_irq.c's
+     * dispatch_all, stranded behind a decrementer handler that had switched threads, so the PE finish interrupt was
+     * never delivered and no device interrupt was posted again. */
     while (g_core_preempt[0] && (c->msr & MSR_EE)) {
-        mtx_lock(&g_irq_lock);
-        g_core_preempt[0] = 0;
-        uint32_t bits = g_irq_bits;
-        g_irq_bits = 0;
-        unsigned head = g_native_head, tail = g_native_tail;
-        g_native_head = tail;
-        mtx_unlock(&g_irq_lock);
         Cpu ic;
-        make_irq_cpu(&ic, c);
         c->msr &= ~MSR_EE;
-        if (bits & RT_IRQ_DEC) run_decrementer(&ic);
-        for (unsigned i = head; i != tail; i++) {
-            NativeIrq n = g_native[i % NATIVE_IRQ_MAX];
+        for (;;) {
+            mtx_lock(&g_irq_lock);
+            if (g_native_head == g_native_tail) {
+                g_irq_bits &= ~RT_IRQ_NATIVE;
+                mtx_unlock(&g_irq_lock);
+                break;
+            }
+            NativeIrq n = g_native[g_native_head++ % NATIVE_IRQ_MAX];
+            if (g_native_head == g_native_tail) g_irq_bits &= ~RT_IRQ_NATIVE;
+            g_core_preempt[0] = g_irq_bits != 0;
+            mtx_unlock(&g_irq_lock);
             make_irq_cpu(&ic, c);
             n.fn(&ic, n.arg);
+        }
+        mtx_lock(&g_irq_lock);
+        int dec = (g_irq_bits & RT_IRQ_DEC) != 0;
+        g_irq_bits &= ~RT_IRQ_DEC;
+        g_core_preempt[0] = g_irq_bits != 0;  /* entries posted since the queue was seen empty keep it set */
+        mtx_unlock(&g_irq_lock);
+        if (dec) {
+            make_irq_cpu(&ic, c);
+            run_decrementer(&ic);
         }
         c->msr |= MSR_EE;
     }

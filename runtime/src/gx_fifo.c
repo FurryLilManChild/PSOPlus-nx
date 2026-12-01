@@ -22,8 +22,10 @@
 #include <threads.h>
 
 #include "gx.h"
+#include "gx_dlcull.h"
 #include "gx_render.h"
 #include "runtime.h"
+#include "settings.h"
 
 #define OS_INTERRUPT_PI_PE_TOKEN  18
 #define OS_INTERRUPT_PI_PE_FINISH 19
@@ -116,42 +118,9 @@ static void pend_push(const uint8_t* p, size_t n) {
 static uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
 
-/* size of one vertex for VAT `vat`, from the current VCD/VAT CP registers */
-static const int k_comp_size[8] = {1, 1, 2, 2, 4, 0, 0, 0};
-static const int k_color_size[8] = {2, 3, 4, 2, 3, 4, 0, 0};
-
-int gx_vertex_size(int vat) {
-    uint32_t lo = g_gx.cp[0x50], hi = g_gx.cp[0x60];
-    uint32_t a = g_gx.cp[0x70 + vat], b = g_gx.cp[0x80 + vat], cc = g_gx.cp[0x90 + vat];
-    int size = 0;
-    for (int i = 0; i < 9; i++) size += (lo >> i) & 1;  /* PNMTXIDX, TEX0..7 MTXIDX: one byte each */
-    static const int idx_size[4] = {0, 0, 1, 2};
-    /* position */
-    int t = (lo >> 9) & 3;
-    if (t == 1) size += ((a & 1) ? 3 : 2) * k_comp_size[(a >> 1) & 7];
-    else size += idx_size[t];
-    /* normal */
-    t = (lo >> 11) & 3;
-    if (t == 1) size += ((a >> 9) & 1 ? 9 : 3) * k_comp_size[(a >> 10) & 7];
-    else if (t >= 2) size += idx_size[t] * (((a >> 9) & 1) && ((a >> 31) & 1) ? 3 : 1);
-    /* colors */
-    for (int c = 0; c < 2; c++) {
-        t = (lo >> (13 + 2 * c)) & 3;
-        int fmt = c == 0 ? (a >> 14) & 7 : (a >> 18) & 7;
-        if (t == 1) size += k_color_size[fmt];
-        else size += idx_size[t];
-    }
-    /* texture coordinates */
-    static const struct { int word, cnt, fmt; } tex[8] = {
-        {0, 21, 22}, {1, 0, 1}, {1, 9, 10}, {1, 18, 19}, {1, 27, 28}, {2, 5, 6}, {2, 14, 15}, {2, 23, 24}};
-    for (int i = 0; i < 8; i++) {
-        t = (hi >> (2 * i)) & 3;
-        uint32_t w = tex[i].word == 0 ? a : tex[i].word == 1 ? b : cc;
-        if (t == 1) size += (((w >> tex[i].cnt) & 1) ? 2 : 1) * k_comp_size[(w >> tex[i].fmt) & 7];
-        else size += idx_size[t];
-    }
-    return size;
-}
+/* size of one vertex for VAT `vat`, from the current VCD/VAT CP registers (gx_dlcull.h, shared with the skip of
+ * off-screen display lists) */
+int gx_vertex_size(int vat) { return gxv_vertex_size(g_gx.cp, vat); }
 
 /* [perf] "draw done": how long after the game issued it (BP 0x45 stored into the pipe) the GP thread
  * reached it. The game waits for it at the end of each frame (GXDrawDone), so this is the GP thread's
@@ -444,8 +413,66 @@ static inline void gs_cmd(int depth, int kind, size_t n) {
     if (g_gxstat == 1) { gs_bytes[depth > 0][kind] += n; gs_cmds[depth > 0][kind]++; }
 }
 
+/* ---- the skip of display lists wholly outside the view (gx_dlcull.h; settings skip_offscreen) ----
+ * GP thread only: the table, the counters (never reset, read for [perf] / [slow] / [bench] by gx_dlcull_totals). */
+static DlcTable g_dlc;
+static uint64_t g_dlc_calls, g_dlc_skipped, g_dlc_skip_draws, g_dlc_skip_verts, g_dlc_boxes;
+static atomic_int g_dlc_reset_req;
+/* the graphics benchmark's replay sets the skip per pass (bench.c): -1 = the setting */
+volatile int g_dlc_force = -1;
+void gx_dlcull_reset(void) { atomic_store(&g_dlc_reset_req, 1); }  /* any thread: the table emptied at the next call */
+void gx_dlcull_totals(uint64_t out[5]) {
+    out[0] = __atomic_load_n(&g_dlc_calls, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&g_dlc_skipped, __ATOMIC_RELAXED);
+    out[2] = __atomic_load_n(&g_dlc_skip_draws, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&g_dlc_skip_verts, __ATOMIC_RELAXED);
+    out[4] = __atomic_load_n(&g_dlc_boxes, __ATOMIC_RELAXED);
+}
+int gx_dlcull_on(void) { int f = g_dlc_force; return f >= 0 ? f : g_settings.skip_offscreen != 0; }
+
+/* 1: the list at physical addr is cullable and wholly outside the view now: the caller skips it. Never while a
+ * graphics benchmark records (the recording keeps every list's memory, so a replay can run with the skip off as well
+ * as on: the replay applies the skip per pass), nor while SR_DFF records a frame or SR_CULL's game-side bounds run
+ * (they read what the lists decode). Only for a perspective projection; the first call of a key, and a call once its
+ * box is DLC_REFRESH_FRAMES GP frames old, make the box and are parsed normally. */
+static int dl_offscreen(uint32_t addr, uint32_t size) {
+    __atomic_store_n(&g_dlc_calls, g_dlc_calls + 1, __ATOMIC_RELAXED);
+    if (g_gx.xf_reg[0x26] != 0 || !gx_dlcull_on() || g_bench_rec || g_dff_active) return 0;
+    int cull_enabled(void);
+    if (cull_enabled()) return 0;
+    if (atomic_load_explicit(&g_dlc_reset_req, memory_order_relaxed) && atomic_exchange(&g_dlc_reset_req, 0))
+        memset(&g_dlc, 0, sizeof g_dlc);
+    uint32_t pa = addr & 0x03FFFFFF;
+    if (pa >= GUEST_RAM_SIZE || size > GUEST_RAM_SIZE - pa) return 0;
+    unsigned long long gx_gp_frame_no(void);
+    uint64_t now = gx_gp_frame_no();
+    DlcEntry* make;
+    DlcEntry* e = dlc_get(&g_dlc, pa, size, g_gx.cp, now, &make);
+    if (!e) {
+        dlc_scan(make, pa, mem_phys(pa), size, g_gx.cp, mem_phys(0), GUEST_RAM_SIZE, now);
+        __atomic_store_n(&g_dlc_boxes, g_dlc_boxes + 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!e->cullable) return 0;
+    int gx_dlcull_view_ok(void);
+    if (!gx_dlcull_view_ok()) return 0;  /* gx_render.c: no 16:9 HUD placement can move these draws */
+    float P[4], m[12], fs;
+    for (int k = 0; k < 4; k++) memcpy(&P[k], &g_gx.xf_reg[0x20 + k], 4);
+    memcpy(&fs, &g_gx.xf_reg[GX_XR_FOV], 4);
+    float kk = dlc_view_k(P[2], fs);
+    if (!(kk > 0.0f)) return 0;
+    uint32_t row = (g_gx.cp[0x30] & 63) * 4;  /* MATINDEX A: the position matrix */
+    memcpy(m, &g_gx.xf_mem[row], sizeof m);
+    if (dlc_box_outside(e->bb, m, P, kk) == DLC_IN) return 0;
+    __atomic_store_n(&g_dlc_skipped, g_dlc_skipped + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dlc_skip_draws, g_dlc_skip_draws + e->draws, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dlc_skip_verts, g_dlc_skip_verts + e->verts, __ATOMIC_RELAXED);
+    return 1;
+}
+
 static void call_display_list(uint32_t addr, uint32_t size, int depth) {
     if (depth > 4 || size > 0x4000000) return;
+    if (dl_offscreen(addr, size)) return;  /* no parse, no decode, no draws */
     if (g_dff_active) gx_dff_memory(addr, size);
     if (g_bench_rec) bench_gp_mem(addr, size);
     const uint8_t* p = mem_phys(addr & 0x03FFFFFF);

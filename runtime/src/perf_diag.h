@@ -53,6 +53,9 @@ typedef struct PerfTotals {
     uint64_t efb_copies, efb_copy_z, ind_draws, ztex_draws;
     uint64_t tex_decodes, tex_decode_bytes;  /* gx_texture.c: textures decoded (new or changed) */
     uint64_t disc_bytes;
+    /* gx_fifo.c's skip of display lists wholly outside the view (GP thread): display list calls, calls skipped, the
+     * draws and vertices the skipped lists hold, boxes made (a key seen for the first time, or its box 30 frames old) */
+    uint64_t dl_calls, dl_skipped, dl_skip_draws, dl_skip_verts, dl_boxes;
     /* the render backend (render thread, GPU timestamps) */
     uint64_t shown;              /* game frames presented on screen (the menu's pause frames not counted) */
     uint64_t rt_frames, rt_busy_ns, rt_gpu_wait_ns;

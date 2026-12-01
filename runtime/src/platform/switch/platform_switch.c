@@ -1201,7 +1201,7 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
            "helper0 %.0f jobs %.0f vertices %.2f ms, helper0 longest run between yields %llu us, taken over from helper0 %.2f, "
            "waiting for helper0 to leave the pool %.3f ms), state snapshots %.1f, texture "
            "lookups %.1f; waiting for the render thread %.1f "
-           "(%.0f frames) | render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f "
+           "(%.0f frames); display lists %.1f called, %.1f skipped off-screen (%.1f draws, %.0f vertices), %.2f boxes made | render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f "
            "[vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms %.2f MB, register blocks and chunk tables "
            "%.2f ms (on the CPU %.2f) %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk tables], draw list %.1f "
            "of it texture uploads %.1f, overlay and present %.1f, other %.1f; draws %.0f in, %.0f to the GPU) | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
@@ -1211,7 +1211,9 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
            "area 0x%02X %s (%s) | audio %.0f AX frames/s | largest of the parallel per-frame times: %s%s",
            now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", (unsigned long long)samples, work, ring,
            idle, flips, busy, parse, dec, vsetup, wake, wakes, wlock, vdec, decw, hud, phit, pmiss, helper, dj[0], dv[0], dj[1], dv[1],
-           dj[2], dv[2], h0ms, (unsigned long long)g_h0_run_max_us, tko, guard, state, tex, gpwait, gpf, rbusy, rwait, rrec,
+           dj[2], dv[2], h0ms, (unsigned long long)g_h0_run_max_us, tko, guard, state, tex, gpwait, gpf,
+           (b->dl_calls - a->dl_calls) / gp, (b->dl_skipped - a->dl_skipped) / gp, (b->dl_skip_draws - a->dl_skip_draws) / gp,
+           (b->dl_skip_verts - a->dl_skip_verts) / gp, (b->dl_boxes - a->dl_boxes) / gp, rbusy, rwait, rrec,
            rsetup, cms[RTC_VTX], cmb[RTC_VTX], cms[RTC_IDX], cmb[RTC_IDX], cms[RTC_XFI], cmb[RTC_XFI], cms[RTC_UBO], ubocpu, cmb[RTC_UBO],
            cother, nunis, nxtabs, rlist, rup, rov, rother, din, dout, gpu, part[0], part[1], part[2], part[3],
            (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,

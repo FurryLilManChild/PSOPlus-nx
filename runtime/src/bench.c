@@ -10,7 +10,9 @@
  * read it, the memory the GP read (display lists, indexed XF loads, TLUT loads) as GX_HOST_MEM blocks. The shadow
  * copy always holds what a replay's RAM holds at that point of the stream: a read whose bytes the shadow already
  * has is not written again (most display lists never change), and a block that is written updates the shadow.
- * The SR_GXSTAT survey runs for the recording's frames and is reported at its end.
+ * The SR_GXSTAT survey runs for the recording's frames and is reported at its end. While recording, the GP thread
+ * never skips an off-screen display list (gx_fifo.c dl_offscreen): every list's memory is in the recording, so a
+ * replay can run with the skip off as well as on.
  * Files (platform_bench_dir: sdmc:/switch/psoplus/bench on the Switch, bench/ in the install folder elsewhere):
  * record.tmp while recording, then record.bin (the one before kept as record.prev.bin); run_next, the marker the
  * menu's "Run graphics benchmark" leaves for the next start. A recording holds game data: never share it.
@@ -19,8 +21,13 @@
  * (core 0) puts back the start state before each pass and feeds each frame's stream into the GP ring (the one the
  * game thread fills otherwise), at 30 frames a second at most; before a frame it waits until the GP thread has
  * consumed the frame before (so the GP never reads the next frame's memory early), then applies the frame's RAM
- * changes. Pass 1 warms up (textures decoded, shaders made); passes 2-4 are measured, each with another way of
- * copying the register blocks (ubo_copy.h, render_deko.c). Then the program closes.
+ * changes. The passes (speed test 4), all with copy method 1 for the register blocks (ubo_copy.h, render_deko.c):
+ *   1  warm-up (textures decoded, shaders made): skip off-screen display lists on, decode helper wake batch 16
+ *   2  skip off, batch 16
+ *   3  skip on, batch 16
+ *   4  skip on, batch 4 (gx_render.c g_dj_wake_batch; live play keeps 16)
+ * The skip (gx_fifo.c dl_offscreen, gx_dlcull.h) runs in the replay as in live play, on the same GP state; its table
+ * is emptied at the start of each pass, so every pass makes its boxes from the start. Then the program closes.
  *
  * What a replay measures: its frame rate is capped at 30 (frames are never fed faster), so the fps figure only shows
  * whether 30 was held; the result is the ms per frame of each thread and of the GPU. Vertex arrays and textures are
@@ -67,7 +74,11 @@ void sched_set_guest_idle(int on);
 
 int g_bench_rec;                 /* a recording is under way (GP thread; gx_fifo.c and gx_texture.c look at it) */
 int g_bench_replay;              /* replay mode: set at start-up, before the GP thread runs */
-volatile int g_ubo_copy_method;  /* ubo_copy.h UBO_COPY_*: the register blocks copy (render_deko.c); 0 outside a replay */
+volatile int g_ubo_copy_method = 1;  /* ubo_copy.h UBO_COPY_*: the register blocks copy (render_deko.c); 1 (UBO_COPY_VEC16)
+                                      * everywhere since speed test 4 */
+extern volatile int g_dlc_force;     /* gx_fifo.c: the skip of off-screen display lists per pass (-1 = the setting) */
+extern volatile int g_dj_wake_batch; /* gx_render.c: the decode helper's wake batch (16 in live play) */
+void gx_dlcull_reset(void);
 
 typedef struct BenchGpState {
     GxState gx;
@@ -435,6 +446,10 @@ static PerfTotals totals(void) {
     return t;
 }
 
+/* the passes' settings (the comment at the top) */
+static const struct { int skip, batch; } k_pass[5] = {{0, 0}, {1, 16}, {0, 16}, {1, 16}, {1, 4}};
+#define PASS_METHOD 1
+
 static void pass_log(int pass, int method, const PerfTotals* a, const PerfTotals* b, uint64_t ticks, unsigned frames_pushed) {
     const double tk = 1.0 / 40500.0;
     double gpf = (double)(b->gp_frames - a->gp_frames), gp = gpf > 0 ? gpf : 1;
@@ -462,11 +477,15 @@ static void pass_log(int pass, int method, const PerfTotals* a, const PerfTotals
              "blocks and chunk tables %.3f (on the CPU %.3f); draw list %.2f; waiting for the GPU %.2f), GPU %.2f ms; draws %.0f in, "
              "%.0f out", rbusy, rrec, c[RTC_VTX], c[RTC_IDX], c[RTC_XFI], c[RTC_UBO], ubocpu, rlist, rwait, gpu, din, dout);
 #endif
-    rt_log("[bench] pass %d (copy method %d): fps %.1f (%.0f of %u frames shown in %.2f s); GP thread %.2f ms/frame (parsing and "
-           "other %.2f, per-draw setup %.2f, decoding here %.2f, waiting for the helpers %.2f; helpers %.2f, of it helper0 %.2f; "
-           "draws decoded: GP thread %.0f, helper1 %.0f, helper0 %.0f, taken over from helper0 %.2f), %s; %.0f vertices",
-           pass, method, fps, gpf, frames_pushed, ticks / 40500000.0, busy, parse, vsetup, vdec, decw, helper, h0, dj[0], dj[1],
-           dj[2], tko, rt, (b->verts - a->verts) / gp);
+    rt_log("[bench] pass %d (copy method %d, skip off-screen %s, wake batch %d): fps %.1f (%.0f of %u frames shown in %.2f s); GP "
+           "thread %.2f ms/frame (parsing and other %.2f, per-draw setup %.2f, decoding here %.2f, waiting for the helpers %.2f; "
+           "helpers %.2f, of it helper0 %.2f; draws decoded: GP thread %.0f, helper1 %.0f, helper0 %.0f, taken over from helper0 "
+           "%.2f), %s; %.0f vertices; display lists %.1f called, %.1f skipped off-screen (%.1f draws, %.0f vertices), %.2f boxes "
+           "made",
+           pass, method, k_pass[pass].skip ? "on" : "off", k_pass[pass].batch, fps, gpf, frames_pushed, ticks / 40500000.0, busy,
+           parse, vsetup, vdec, decw, helper, h0, dj[0], dj[1], dj[2], tko, rt, (b->verts - a->verts) / gp,
+           (b->dl_calls - a->dl_calls) / gp, (b->dl_skipped - a->dl_skipped) / gp, (b->dl_skip_draws - a->dl_skip_draws) / gp,
+           (b->dl_skip_verts - a->dl_skip_verts) / gp, (b->dl_boxes - a->dl_boxes) / gp);
 }
 
 static int replay_thread(void* arg) {
@@ -527,7 +546,7 @@ static int replay_thread(void* arg) {
            (double)end / 1048576.0, h.build, h.record_ticks / 40500000.0,
            c.mem ? "loaded into memory" : "read from the card during each pass (not enough memory to hold them)");
     for (int pass = 1; pass <= 4; pass++) {
-        int method = pass >= 2 ? pass - 2 : 0;
+        int method = PASS_METHOD;
         if (pass == 1) {  /* what the passes run with: the clocks and the picture settings now (not those of the recording) */
             char clk[96];
             platform_clocks_str(clk, sizeof clk);
@@ -547,6 +566,9 @@ static int replay_thread(void* arg) {
         gx_tmem_set(tmem);
         memcpy(mem_phys(0), ram0, GUEST_RAM_SIZE);
         g_ubo_copy_method = method;
+        g_dlc_force = k_pass[pass].skip;
+        g_dj_wake_batch = k_pass[pass].batch;
+        gx_dlcull_reset();  /* the GP thread empties the table at its next display list call */
         cur_rewind(&c);
         PerfTotals a = totals();
         uint64_t t0 = rt_ticks();
@@ -581,11 +603,14 @@ static int replay_thread(void* arg) {
             break;
         }
         if (pass == 1)
-            rt_log("[bench] pass 1 (warm-up, copy method 0): %u frames in %.2f s", frame, ticks / 40500000.0);
+            rt_log("[bench] pass 1 (warm-up, copy method %d, skip off-screen %s, wake batch %d): %u frames in %.2f s", method,
+                   k_pass[1].skip ? "on" : "off", k_pass[1].batch, frame, ticks / 40500000.0);
         else
             pass_log(pass, method, &a, &b, ticks, frame);
     }
-    g_ubo_copy_method = 0;
+    g_ubo_copy_method = PASS_METHOD;
+    g_dlc_force = -1;
+    g_dj_wake_batch = 16;
     rt_log("[bench] done");
     fclose(f);
     bench_leave();

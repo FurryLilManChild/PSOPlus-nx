@@ -14,7 +14,7 @@ WRONG BUILD. Otherwise prints the facts, each with the log line it comes from:
              adds the helper wakes, the copy's CPU time and the draws merged; speed test 3's the decode split between
              the GP thread, helper1 and helper0, and the audio frames a second), the CPU by thread lines averaged per
              core and thread, the last [perf] draw processing parts, decode split and [deko3d] lines, the last vertex
-             format report
+             format report; speed test 4's display list skip ([slow] GP section averaged, the last [perf] line)
   benchmark  the graphics benchmark's [bench] lines (recording progress, the replay's passes) and the GX survey
              ([gxstat]) written at the end of a recording
   area       the game's floor / area changes ([area]), the port menu's pause ([menu], [pause])
@@ -56,6 +56,8 @@ SLOW_SPLIT = re.compile(r"decode split: GP thread {0} draws {0} vertices, helper
                         r"vertices {0} ms, helper0 longest run between yields {0} us(?:, taken over from helper0 {0}, waiting "
                         r"for helper0 to leave the pool {0} ms)?".format(NUM))
 SLOW_AX = re.compile(r"\| audio {0} AX frames/s".format(NUM))
+# speed test 4: the skip of display lists wholly outside the view (GP section; older lines do not have it)
+SLOW_DLC = re.compile(r"display lists {0} called, {0} skipped off-screen \({0} draws, {0} vertices\), {0} boxes made".format(NUM))
 
 
 def slow_timing(lines):
@@ -94,6 +96,11 @@ def slow_timing(lines):
                    "helper1 %.0f jobs %.0f vertices, helper0 %.0f jobs %.0f vertices %.2f ms; helper0 longest run between yields "
                    "%.0f us on average, %.0f us at most; jobs taken over from helper0 %.2f, waiting for helper0 to leave the pool "
                    "%.3f ms" % tuple([len(split)] + a[:8] + [max(r[7] for r in split)] + a[8:]))
+    dlc = [[float(x) for x in m.groups()] for m in (SLOW_DLC.search(l) for l in lines if "[slow]" in l) if m]
+    if dlc:
+        a = [sum(c) / len(dlc) for c in zip(*dlc)]
+        out.append("display lists (%d [slow] lines of speed test 4's format, average per frame): %.1f called, %.1f skipped "
+                   "off-screen (%.1f draws, %.0f vertices), %.2f boxes made" % tuple([len(dlc)] + a))
     ax = [float(m.group(1)) for m in (SLOW_AX.search(l) for l in lines if "[slow]" in l) if m]
     if ax:
         out.append("audio (%d [slow] lines): %.0f AX frames/s on average, lowest %.0f (200 needed)" % (len(ax), sum(ax) / len(ax), min(ax)))
@@ -180,11 +187,16 @@ def benchmark(lines):
         r = BENCH_RT.search(m.string)
         rt = ("render thread %s ms (recording %s, register blocks %s, on the CPU %s, draw list %s, waiting for the GPU %s), GPU %s ms"
               % r.groups()) if r else "render thread n/a"
-        out.append("pass %s, copy method %s: %s fps; GP thread %s ms/frame; %s" % (m.group(1), m.group(2), m.group(3), m.group(4), rt))
+        d = BENCH_DLC.search(m.string)
+        dl = ("; display lists %s called, %s skipped (%s draws, %s vertices), %s boxes made" % d.groups()) if d else ""
+        out.append("pass %s, copy method %s%s: %s fps; GP thread %s ms/frame; %s%s" % (
+            m.group(1), m.group(2), ", " + m.group(3) if m.group(3) else "", m.group(4), m.group(5), rt, dl))
     return out or ["(no lines)"]
 
 
-BENCH_PASS = re.compile(r"\[bench\] pass (\d+) \(copy method (\d+)\): fps {0} .*?; GP thread {0} ms/frame".format(NUM))
+# speed test 3: "pass 2 (copy method 0): ..."; speed test 4 names the pass's other settings and adds the display list skip
+BENCH_PASS = re.compile(r"\[bench\] pass (\d+) \(copy method (\d+)(?:, ([^)]*))?\): fps {0} .*?; GP thread {0} ms/frame".format(NUM))
+BENCH_DLC = re.compile(r"display lists {0} called, {0} skipped off-screen \({0} draws, {0} vertices\), {0} boxes made".format(NUM))
 BENCH_RT = re.compile(r"render thread {0} ms \(recording {0}: .*?register blocks and chunk tables {0} \(on the CPU {0}\); "
                       r"draw list {0}; waiting for the GPU {0}\), GPU {0} ms".format(NUM))
 
@@ -231,6 +243,7 @@ def main():
     timing = slow_timing(lines) + cpu_by_thread(lines)
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+draw processing parts")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+vertex decode split")]
+    timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+display lists per frame")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\] .*draws per frame")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\]\s+recording copies")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"vertex formats by (decode|decode and setup) time", 5)

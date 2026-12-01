@@ -50,6 +50,8 @@ typedef struct Settings {
     int right_stick;    /* RIGHT_STICK_*: what the right stick (the GameCube C-stick) does in the field (cam_stick.c) */
     int cam_invert_x;   /* right stick camera: 1 = left and right turn the other way */
     int cam_invert_y;   /* right stick camera: 1 = up and down move the camera the other way */
+    int skip_offscreen; /* 1: the GP thread skips display lists wholly outside the view (gx_fifo.c, gx_dlcull.h;
+                           speed test 4, on by default in that test build) */
     /* online play (net_native.c): the DNS server(s) asked for the game's server names, "a.b.c.d" or
      * "a.b.c.d:port", or two of them separated by a comma (the second asked when the first does not answer).
      * Empty (the default): Schtserv's 3.18.217.27, then its older 144.217.87.48. Saved as net_dns=... */

@@ -454,6 +454,11 @@ void tab_display() {
         g_settings.fov = 100;
         settings_apply();
     }
+    heading("Speed");
+    if (check("Skip off-screen models", &g_settings.skip_offscreen,
+              "Models wholly outside the picture are not drawn at all, which saves time in busy areas. If something "
+              "pops in at the edge of the screen, turn this off to see whether this is the cause."))
+        settings_apply();
 #ifdef PIC_RES_RADIO
     heading("Resolution");
     for (int i = 0; i < RES_MODES; i++) {

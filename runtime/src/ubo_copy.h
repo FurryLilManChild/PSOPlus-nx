@@ -1,7 +1,7 @@
 /* The register blocks and chunk tables copy (render_deko.c, the "tc4..tc5" part of a frame's recording): each
  * frame's GxUniforms and GxXTab arrays copied into the frame's GPU memory slot at the uniform buffer alignment.
- * Three ways of doing it, picked by the graphics benchmark's replay per measured pass (bench.c; outside a replay
- * always method 0):
+ * Three ways of doing it (bench.c g_ubo_copy_method). Method 1 is the default everywhere since speed test 4 (speed
+ * test 3's replay on the console: 1.32 ms a frame against 6.44 for method 0); the replay can still pick another:
  *   0  memcpy per block into the slot (as before)
  *   1  a 16-byte vector copy loop per block (NEON on the Switch, two 64-bit words elsewhere)
  *   2  the strided layout built in a cached staging buffer, then one memcpy of the whole span into the slot

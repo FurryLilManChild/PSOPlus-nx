@@ -1,5 +1,62 @@
 # Progress log (newest first)
 
+## 2026-12-01: Speed test 4: the teleporter freeze, the faster register blocks copy, skipping off-screen display lists, benchmark passes (test build, not yet run on the console)
+
+The four changes approved after speed test 3:
+
+- The teleporter freeze (sched.c deliver). Console evidence: the game froze in GXDrawDone; "[irq] pending 05001880
+  posted 1" (os_irq.c's dispatch_all queued but never run, so no device interrupt was ever posted again), "[irqstate]
+  native queue 0 queued, irq bits 0, handlers running 1", and a priority 8 guest thread parked at __OSReschedule inside
+  DecrementerExceptionCallback. deliver() took the decrementer bit and the whole native queue in one batch under the
+  lock and ran the decrementer first; its __OSReschedule handed the CPU to another guest thread and parked this host
+  thread, with dispatch_all already off the queue and in its local batch. Now each round runs the native entries
+  first, each taken off the queue under the lock just before it runs (RT_IRQ_NATIVE and the preempt flag stay set
+  while entries remain, and are cleared only when the queue is seen empty), then the decrementer last (its bit cleared
+  only when it is taken). A handler that blocks strands nothing: the guest thread that runs next delivers the rest at
+  its own interrupt checks. MSR.EE handling, the loop, the in-handler flags, gx_pipe_idle and the final reschedule are
+  as before. The order matches the hardware's priority for two pending exceptions (external interrupt before
+  decrementer, as recalled from the 750's exception priority table; not checked here), and the game cannot see the
+  difference otherwise: both are asynchronous, and its alarm and device handlers only queue work or wake threads.
+  SR_DETCLOCK traces of this build will order the two differently from older builds' traces when both are pending.
+- The register blocks copy: method 1 (the 16-byte vector loop, ubo_copy.h) is the default in live play and in every
+  benchmark pass (speed test 3's replay on the console: 1.32 ms a frame against 6.44 for memcpy). The replay can still
+  set another method.
+- Skipping display lists wholly outside the view, on the GP thread (gx_fifo.c dl_offscreen, gx_dlcull.h). Before a
+  list is parsed (the immediate stream's calls and nested ones), when the projection is perspective and the setting is
+  on: a list is cullable when it holds only triangle draws (NOPs and vertex cache invalidates allowed) and none of its
+  draws has a position matrix index in its vertices; anything else (CP, XF, BP or indexed XF loads, nested calls, lines
+  or points, unknown bytes, draws cut short, an index outside RAM, a value that is not finite) is never skipped. The
+  key: list address and size, position array base and stride, VCD low and high and VAT A / B / C of each VAT the draws
+  use (all of the vertex format, since the vertex size decides where each draw's positions are). The box (object-space
+  min and max of the positions the draws use, read direct from the list or indexed from the array, honouring format,
+  count and fraction bits) is made by walking the draws the first time a key is seen and again when it is 30 GP frames
+  old; those calls are parsed normally. The test: the 8 corners through the position matrix MATINDEX A names and the
+  perspective projection (x = P0 vx + P1 vz, y = P2 vy + P3 vz, w = -vz, as gx.vert); skipped only when all 8 are
+  outside the same plane: x < -k w, x > k w, y < -k w, y > k w with k = 1.05 (5% margin, widened further when the
+  field of view setting shows more than the game's projection), or w <= 0 for all (behind the eye). Near and far depth
+  are not tested. In 16:9 only lists drawn in the world context are skipped (the HUD and other 2D placed through the
+  perspective projection can be moved on screen by the port). Never while a graphics benchmark records (the recording
+  keeps every list's memory; the replay applies the skip per pass), nor under SR_DFF or SR_CULL (the old game-thread
+  model cull, cull.c, unchanged and off). The table is GP-thread only: 4096 entries, 16 probes, the oldest of a full
+  probe run evicted. Setting: Display > Speed > "Skip off-screen models" (settings.ini skip_offscreen, on by default in
+  this test build). Counted per frame: display list calls, skipped, the draws and vertices the skipped lists hold, boxes
+  made: in the [slow] line's GP section, a new "[perf]   display lists per frame" line and the [bench] pass lines.
+- Benchmark passes (bench.c): 1 warm-up (skip on), 2 skip off, 3 skip on, 4 skip on with the decode helper wake batch
+  4 instead of 16 (gx_render.c g_dj_wake_batch, 16 in live play); copy method 1 in all; the skip table is emptied at
+  each pass start. Each [bench] pass line names its settings and gives the skip counters.
+
+tools/read_log.py: the [slow] lines' display list figures averaged, the last "[perf]   display lists" line, the
+[bench] pass lines' settings and skip counters; older logs read as before.
+
+Checks: dlcull_test (new, tools/tests/run_dlcull_test.sh) 53 checks pass: the box for direct (s16 with fraction, a
+texture matrix index byte before the position) and indexed positions (16-bit f32 and 8-bit u8 xy), the lists never
+cullable, the corner test (in, each of the five ways out, straddling, inside and past the margin, through w = 0, moved
+by the matrix, not finite), the field of view factor, key mismatches (size, position fraction, colour format, array
+base) and the same entry for an unused VAT or another matrix index, the refresh at 30 frames, the table bounded. The
+other host tests that build here pass (bench_fmt 44, ubo_copy 527, perf_diag 73, vdec 24,204, interp, cam_stick,
+dispatch_cache, pso_wide, mtx_writer, net_native, movie_vlc). The Switch build compiles and links with no warnings.
+Not checked on the console yet: whether the freeze is gone, how many lists PSO's areas skip, and pop-in at the edges.
+
 ## 2026-12-01: Speed test 3: audio and timer priority, a second decode helper, the graphics benchmark (test build, not yet run on the console)
 
 Measured before (Barba Ray, stock clocks): game thread about 15 ms a frame on core 0 and idle about 28; core 1 decode

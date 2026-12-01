@@ -1565,7 +1565,8 @@ static void execute(GxFrame* f) {
     int ubo_ok = f->nunis * ustride + f->nxtabs * xstride <= SLOT_UBO;
     uint64_t tc4 = armGetSystemTick(), cpu4 = rt_thread_cpu_ns();
     if (ubo_ok) {
-        /* the method: 0 (memcpy per block) except in the graphics benchmark's measured passes (bench.c, ubo_copy.h) */
+        /* the method: 1 (the 16-byte vector loop; speed test 3's replay: 1.32 ms a frame against memcpy's 6.44) in live
+         * play and in every benchmark pass; the replay can still set another (bench.c, ubo_copy.h) */
         extern volatile int g_ubo_copy_method;
         static UboStaging staging;
         int m = g_ubo_copy_method;
