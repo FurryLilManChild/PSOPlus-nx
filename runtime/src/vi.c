@@ -278,6 +278,7 @@ void vi_det_frame_wait(uint32_t thread) {
 static int vi_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("vi");
     g_field_start = rt_ticks();
     for (;;) {
         uint64_t next = g_field_start + TICKS_PER_FIELD;

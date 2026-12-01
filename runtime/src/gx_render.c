@@ -235,6 +235,10 @@ unsigned gx_vtxfmt_totals(VtxFmtTotals* out, unsigned max) {
 #define DJ_MAX 4096
 #define DJ_BYTES (2u << 20)
 #define DJ_PLANS 1024                              /* plan copies between two syncs */
+/* a sleeping helper is woken only once this many jobs wait (one wake per batch, not per draw). Nothing depends on
+ * the wake for correctness: a helper left asleep looks again after its 2 ms timed wait, and gx_decode_sync runs every
+ * job not yet taken on the GP thread itself before anything reads the vertices. */
+#define DJ_WAKE_BATCH 16
 static DecJob* g_dj;
 static uint8_t* g_dj_bytes;
 static uint32_t g_dj_used;                         /* stream bytes queued (GP thread) */
@@ -252,6 +256,9 @@ static _Atomic uint64_t g_dj_helper_all;           /* the same, never reset ([pa
  * gx_decode_sync), waiting for the helper's job in progress (g_decwait_all), HUD placement (wide_place,
  * wide_anchor); and the time inside gx_decode_sync (so a sync inside a draw is not counted twice) */
 static uint64_t g_vsetup_all, g_vdec_gp_all, g_hud_all, g_sync_all;
+/* of the per-draw setup (inside g_vsetup_all, reported as a part of it, never added to it): waking the helper,
+ * from before its lock to after the unlock, and of that the wait for the lock (ticks); and the wakes */
+static uint64_t g_wake_all, g_wake_lock_all, g_wakes_all;
 static PlanCache g_plans;                           /* GP thread (hits and misses read by any thread, relaxed) */
 
 static int dj_run_one(int helper) {
@@ -277,6 +284,7 @@ static int dj_run_one(int helper) {
 static int dj_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);
+    rt_thread_name("helper");
     rt_thread_lower_priority();
     for (;;) {
         if (dj_run_one(1)) continue;
@@ -359,10 +367,20 @@ static int dj_queue(PlanEntry* pe, uint8_t* out, uint32_t count, const uint8_t* 
     memcpy(g_dj_bytes + g_dj_used, vertices, bytes);
     g_dj_used += (bytes + 7) & ~7u;
     atomic_store_explicit(&g_dj_pub, n + 1, memory_order_release);
-    if (atomic_load_explicit(&g_dj_sleeping, memory_order_acquire)) {
+    if (atomic_load_explicit(&g_dj_sleeping, memory_order_acquire) &&
+        n + 1 - atomic_load_explicit(&g_dj_next, memory_order_relaxed) >= DJ_WAKE_BATCH) {
+        uint64_t t0 = rt_ticks();
         mtx_lock(&g_dj_lock);
+        uint64_t t1 = rt_ticks();
         cnd_signal(&g_dj_cv);
+        /* woken: no second wake while it has not run yet (it clears the flag itself too, under the lock, when it
+         * wakes, and sets it again only under the lock, before it waits) */
+        atomic_store(&g_dj_sleeping, 0);
         mtx_unlock(&g_dj_lock);
+        uint64_t t2 = rt_ticks();
+        g_wake_all += t2 - t0;
+        g_wake_lock_all += t1 - t0;
+        g_wakes_all++;
     }
     return 1;
 }
@@ -1991,16 +2009,19 @@ static void efb_copy(uint32_t v) {
                 }
                 {   /* vertex decode in parts (ms/frame): per-draw setup, decoding on this thread, waiting for the
                      * helper, HUD placement; and how often a draw's plan was reused from the recent plans table */
-                    static uint64_t su0, dg0, dw0, hu0, ph0, pm0;
+                    static uint64_t su0, dg0, dw0, hu0, ph0, pm0, wk0, wl0, wn0;
                     uint64_t ph = g_plans.hits, pm = g_plans.misses;
-                    rt_log("[perf]   draw processing parts: vertex decode %.2f ms/frame [per-draw setup %.2f, decoding on this thread "
+                    rt_log("[perf]   draw processing parts: vertex decode %.2f ms/frame [per-draw setup %.2f (of it waking the helper "
+                           "%.3f, %.1f wakes/frame, of it waiting for the lock %.3f), decoding on this thread "
                            "%.2f, waiting for the helper %.2f, HUD placement %.2f] (+ %.2f on the helper thread), state snapshots "
                            "%.2f ms/frame (%u/frame); draw plans per frame: %.0f reused, %.0f made",
-                           g_decode_ticks * 1000.0 / 40500000.0 / 120, (g_vsetup_all - su0) * ms, (g_vdec_gp_all - dg0) * ms,
+                           g_decode_ticks * 1000.0 / 40500000.0 / 120, (g_vsetup_all - su0) * ms, (g_wake_all - wk0) * ms,
+                           (g_wakes_all - wn0) / 120.0, (g_wake_lock_all - wl0) * ms, (g_vdec_gp_all - dg0) * ms,
                            (g_decwait_all - dw0) * ms, (g_hud_all - hu0) * ms,
                            atomic_exchange(&g_dj_helper_ticks, 0) * 1000.0 / 40500000.0 / 120, g_state_ticks * 1000.0 / 40500000.0 / 120,
                            g_state_pushes / 120, (ph - ph0) / 120.0, (pm - pm0) / 120.0);
                     su0 = g_vsetup_all; dg0 = g_vdec_gp_all; dw0 = g_decwait_all; hu0 = g_hud_all; ph0 = ph; pm0 = pm;
+                    wk0 = g_wake_all; wl0 = g_wake_lock_all; wn0 = g_wakes_all;
                 }
                 g_decode_ticks = g_state_ticks = 0;
                 g_state_pushes = 0;
@@ -2102,6 +2123,9 @@ void gx_perf_totals(PerfTotals* t) {
     t->gp_vsetup = LD(g_vsetup_all);
     t->gp_vdec = LD(g_vdec_gp_all);
     t->gp_hud = LD(g_hud_all);
+    t->gp_wake = LD(g_wake_all);
+    t->gp_wake_lock = LD(g_wake_lock_all);
+    t->gp_wakes = LD(g_wakes_all);
     t->plan_hits = LD(g_plans.hits);
     t->plan_misses = LD(g_plans.misses);
     uint64_t gx_ring_wait_total(void);

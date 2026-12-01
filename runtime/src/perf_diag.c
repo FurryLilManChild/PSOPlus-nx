@@ -244,3 +244,43 @@ void vtxfmt_timing(uint64_t dec_ticks, uint64_t setup_ticks, uint64_t verts, uin
              verts ? dec_ticks * ms * 1e6 / (double)verts : 0.0, draws ? setup_ticks * ms * 1e3 / (double)draws : 0.0,
              layout == 1 ? "full" : "common");
 }
+
+/* ---- CPU time by thread ---- */
+void thread_cpu_text(const ThreadCpu* t, unsigned n, double frames, char* out, size_t cap) {
+    size_t o = 0;
+#define PUT(...) do { if (o < cap) { int w_ = snprintf(out + o, cap - o, __VA_ARGS__); if (w_ > 0) o += (size_t)w_; } } while (0)
+    if (cap) out[0] = 0;
+    if (frames <= 0) frames = 1;
+    int lo = 0, hi = -1;
+    for (unsigned i = 0; i < n; i++) {
+        if (i == 0 || t[i].core < lo) lo = t[i].core;
+        if (i == 0 || t[i].core > hi) hi = t[i].core;
+    }
+    int first_core = 1;
+    for (int core = lo; core <= hi; core++) {
+        int first = 1;
+        for (unsigned i = 0; i < n; i++) {
+            if (t[i].core != core) continue;
+            const char* nm = t[i].name ? t[i].name : "?";
+            int seen = 0;  /* added up with an earlier one of the same name on this core */
+            for (unsigned j = 0; j < i && !seen; j++)
+                seen = t[j].core == core && !strcmp(t[j].name ? t[j].name : "?", nm);
+            if (seen) continue;
+            unsigned cnt = 0, ok = 0;
+            double ms = 0;
+            for (unsigned j = i; j < n; j++)
+                if (t[j].core == core && !strcmp(t[j].name ? t[j].name : "?", nm)) {
+                    cnt++;
+                    if (t[j].ok) { ok++; ms += t[j].ms; }
+                }
+            if (first) PUT("%score %d ", first_core ? "" : "; ", core);
+            else PUT(", ");
+            first = first_core = 0;
+            PUT("%s", nm);
+            if (cnt > 1) PUT(" (%u)", cnt);
+            if (ok) PUT(" %.1f", ms / frames);
+            else PUT(" n/a");
+        }
+    }
+#undef PUT
+}

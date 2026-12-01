@@ -90,6 +90,7 @@ static Card g_card_a;
 static int card_writer(void* arg) {
     Card* c = arg;
     rt_thread_pin(2);  /* off the game thread's core 0 (see di.c's di_timer) */
+    rt_thread_name("card writer");
     for (;;) {
         struct timespec ts = {0, 100000000};
         thrd_sleep(&ts, NULL);

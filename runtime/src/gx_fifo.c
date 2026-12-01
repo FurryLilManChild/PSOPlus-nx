@@ -636,6 +636,7 @@ static void ring_kick(void) {
 static int gp_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("GP");
     rt_thread_lower_priority();
     profile_register_thread();
     const char* slow = getenv("SR_GPSLOW");

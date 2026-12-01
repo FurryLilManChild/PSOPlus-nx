@@ -761,9 +761,125 @@ void rt_thread_raise_priority(void) {
     if (R_FAILED(rc)) rt_log("[switch] svcSetThreadPriority(%d) failed (0x%X)", prio - 1, rc);
 }
 
-void rt_thread_pin(int core) {
+/* ---- the runtime's threads, for their CPU time by thread ([slow] lines) ----
+ * Each thread pins itself to its core at its start (rt_thread_pin): that call registers it, with its kernel
+ * handle, the core and where it was called from (an offset from the start of the program, __start__ in libnx's
+ * linker script, for addr2line against the ELF); rt_thread_name names it. The profiler thread lists new ones
+ * ([threads] lines) and reads each one's CPU time once a second (thr_second). */
+#define THR_MAX 32
+typedef struct {
+    Handle h;
+    _Atomic int core;
+    uint32_t off;
+    const char* _Atomic name;
+    _Atomic int ready;
+    int bad;            /* svcGetInfo failed for it: unavailable from then on (profiler thread) */
+    uint64_t prev_ns;   /* its CPU time at the last read (profiler thread) */
+    double sec_ms;      /* its CPU time in the last second */
+    int sec_ok;
+} ThrReg;
+static ThrReg g_thr[THR_MAX];
+static _Atomic unsigned g_thr_claim;
+static unsigned g_thr_listed;  /* entries already in a [threads] line (profiler thread) */
+extern char __start__[] __attribute__((visibility("hidden")));
+
+static ThrReg* thr_find(Handle h) {
+    unsigned n = atomic_load(&g_thr_claim);
+    if (n > THR_MAX) n = THR_MAX;
+    for (unsigned i = 0; i < n; i++)
+        if (atomic_load_explicit(&g_thr[i].ready, memory_order_acquire) && g_thr[i].h == h) return &g_thr[i];
+    return NULL;
+}
+
+__attribute__((noinline)) void rt_thread_pin(int core) {
     Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     if (R_FAILED(rc)) rt_log("[switch] svcSetThreadCoreMask(%d) failed (0x%X)", core, rc);
+    Handle h = threadGetCurHandle();
+    ThrReg* r = thr_find(h);
+    if (r) {  /* pinned again: the new core */
+        atomic_store(&r->core, core);
+        return;
+    }
+    unsigned i = atomic_fetch_add(&g_thr_claim, 1);
+    if (i >= THR_MAX) {
+        if (i == THR_MAX) rt_log("[threads] more than %d threads: the rest get no CPU time figures", THR_MAX);
+        return;
+    }
+    r = &g_thr[i];
+    r->h = h;
+    atomic_store(&r->core, core);
+    r->off = (uint32_t)((uintptr_t)__builtin_return_address(0) - (uintptr_t)__start__);
+    atomic_store(&r->name, "?");
+    atomic_store_explicit(&r->ready, 1, memory_order_release);
+}
+
+void rt_thread_name(const char* name) {
+    ThrReg* r = thr_find(threadGetCurHandle());
+    if (r) atomic_store(&r->name, name);
+}
+
+/* a thread's CPU time (ns) by its handle; 0 and *rc on failure */
+static uint64_t thr_cpu_ns(Handle h, Result* rc) {
+    u64 ticks = 0;
+    *rc = hosversionAtLeast(13, 0, 0) ? svcGetInfo(&ticks, InfoType_ThreadTickCount, h, TickCountInfo_Total)
+                                      : svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, h, TickCountInfo_Total);
+    return R_SUCCEEDED(*rc) ? armTicksToNs(ticks) : 0;
+}
+
+/* once a second (profiler thread): lists threads registered since the last call, and each one's CPU time in the
+ * second (sec_ms) */
+static void thr_second(void) {
+    unsigned n = atomic_load(&g_thr_claim);
+    if (n > THR_MAX) n = THR_MAX;
+    while (g_thr_listed < n && atomic_load_explicit(&g_thr[g_thr_listed].ready, memory_order_acquire)) {
+        const ThrReg* r = &g_thr[g_thr_listed];
+        if (!g_thr_listed)
+            rt_log("[threads] name core offset (from the program's start, for addr2line -f -e the .elf), one line each:");
+        rt_log("[threads] %s %d 0x%X", atomic_load(&r->name), atomic_load(&r->core), r->off);
+        g_thr_listed++;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        ThrReg* r = &g_thr[i];
+        r->sec_ok = 0;
+        if (!atomic_load_explicit(&r->ready, memory_order_acquire)) continue;
+        if (r->bad) continue;
+        Result rc;
+        uint64_t ns = thr_cpu_ns(r->h, &rc);
+        if (R_FAILED(rc)) {
+            static int logged;
+            if (!logged++)
+                rt_log("[threads] svcGetInfo (thread tick count) failed for thread %s (0x%X): such threads are shown as n/a",
+                       atomic_load(&r->name), rc);
+            r->bad = 1;
+            continue;
+        }
+        if (r->prev_ns && ns >= r->prev_ns) {
+            r->sec_ms = (ns - r->prev_ns) / 1e6;
+            r->sec_ok = 1;
+        }
+        r->prev_ns = ns ? ns : 1;
+    }
+}
+
+/* the [slow] line's companion: each thread's CPU ms per shown frame in the last second, by core */
+static void thr_slow_line(double frames) {
+    unsigned n = atomic_load(&g_thr_claim);
+    if (n > THR_MAX) n = THR_MAX;
+    ThreadCpu t[THR_MAX];
+    unsigned k = 0;
+    for (unsigned i = 0; i < n; i++) {
+        ThrReg* r = &g_thr[i];
+        if (!atomic_load_explicit(&r->ready, memory_order_acquire)) continue;
+        t[k].name = atomic_load(&r->name);
+        t[k].core = atomic_load(&r->core);
+        t[k].ms = r->sec_ms;
+        t[k].ok = r->sec_ok;
+        k++;
+    }
+    if (!k) return;
+    static char line[1024];
+    thread_cpu_text(t, k, frames, line, sizeof line);
+    rt_log("[slow]   CPU by thread, ms/frame (%.0f frames shown): %s", frames, line);
 }
 
 /* ---- guest memory window (ppc_mem_base_var is defined in memory.c) ---- */
@@ -1032,6 +1148,9 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     double helper = (b->gp_helper - a->gp_helper) * tk / gp, state = (b->gp_state - a->gp_state) * tk / gp;
     double vsetup = (b->gp_vsetup - a->gp_vsetup) * tk / gp, vdec = (b->gp_vdec - a->gp_vdec) * tk / gp;
     double hud = (b->gp_hud - a->gp_hud) * tk / gp;
+    /* waking the decode helper: a part of the per-draw setup (shown inside it, not added to any total) */
+    double wake = (b->gp_wake - a->gp_wake) * tk / gp, wlock = (b->gp_wake_lock - a->gp_wake_lock) * tk / gp;
+    double wakes = (b->gp_wakes - a->gp_wakes) / gp;
     double phit = (b->plan_hits - a->plan_hits) / gp, pmiss = (b->plan_misses - a->plan_misses) / gp;
     double tex = (b->gp_tex - a->gp_tex) * tk / gp, gpwait = (b->gp_wait - a->gp_wait) * tk / gp;
     double rbusy = (b->rt_busy_ns - a->rt_busy_ns) / 1e6 / rt, rwait = (b->rt_gpu_wait_ns - a->rt_gpu_wait_ns) / 1e6 / rt;
@@ -1047,6 +1166,8 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     }
     double cother = rsetup > csum ? rsetup - csum : 0;  /* texture preparation, binding, the bloom scan */
     double nunis = (b->rt_unis - a->rt_unis) / rt, nxtabs = (b->rt_xtabs - a->rt_xtabs) / rt;
+    double ubocpu = (b->rt_ubo_cpu_ns - a->rt_ubo_cpu_ns) / 1e6 / rt;
+    double din = (b->rt_draws_in - a->rt_draws_in) / rt, dout = (b->rt_draws_out - a->rt_draws_out) / rt;
     double gpu = (b->gpu_ns - a->gpu_ns) / 1e6 / gu;
     double part[GPU_PARTS];
     for (int k = 0; k < GPU_PARTS; k++) part[k] = (b->gpu_part_ns[k] - a->gpu_part_ns[k]) / 1e6 / sp;
@@ -1062,20 +1183,20 @@ static void slow_line(const PerfTotals* a, const PerfTotals* b, uint64_t elapsed
     const char* an = pso_area_name(b->area);
     rt_log("[slow] %.0f s: %.1f fps shown%s, %llu profiler samples | game thread %.1f ms/frame work (of it waiting for "
            "the GP ring %.1f), guest idle %.1f (%.0f game frames) | GP thread %.1f ms/frame busy: parsing and other %.1f, vertex decode %.1f "
-           "[per-draw setup %.2f, decoding on this thread %.2f, waiting for the helper %.2f, HUD placement %.2f; draw plans per frame "
+           "[per-draw setup %.2f (of it waking the helper %.3f ms, %.1f wakes, of it waiting for the lock %.3f), decoding on this thread %.2f, waiting for the helper %.2f, HUD placement %.2f; draw plans per frame "
            "%.0f reused, %.0f made] + helper %.1f, state snapshots %.1f, texture lookups %.1f; waiting for the render thread %.1f "
            "(%.0f frames) | render thread %.1f ms/frame: waiting for the GPU %.1f, recording %.1f (vertex and state copies %.1f "
            "[vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms %.2f MB, register blocks and chunk tables "
-           "%.2f ms %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk tables], draw list %.1f "
-           "of it texture uploads %.1f, overlay and present %.1f, other %.1f) | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
-           "options %.1f, upscale / present %.1f | per frame %.0f draws, %.0f vertices, %.0f primitives, %.0f fragment "
+           "%.2f ms (on the CPU %.2f) %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk tables], draw list %.1f "
+           "of it texture uploads %.1f, overlay and present %.1f, other %.1f; draws %.0f in, %.0f to the GPU) | GPU %.1f ms/frame: scene %.1f, EFB copies %.1f, picture "
+           "options %.1f, upscale / present %.1f | per frame %.0f GX draws, %.0f vertices, %.0f primitives, %.0f fragment "
            "shader runs, EFB copies %.1f (from depth %.1f), indirect-texture draws %.1f, Z-texture draws %.1f | this "
            "second %llu texture uploads (%llu KB), %llu textures decoded, disc %llu KB |%s, internal %.2fx, %s | floor %u, "
            "area 0x%02X %s (%s) | largest of the parallel per-frame times: %s%s",
            now_s, fps, kind == SEC_RECOVERY ? " (the second after a slow one)" : "", (unsigned long long)samples, work, ring,
-           idle, flips, busy, parse, dec, vsetup, vdec, decw, hud, phit, pmiss, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec,
-           rsetup, cms[RTC_VTX], cmb[RTC_VTX], cms[RTC_IDX], cmb[RTC_IDX], cms[RTC_XFI], cmb[RTC_XFI], cms[RTC_UBO], cmb[RTC_UBO],
-           cother, nunis, nxtabs, rlist, rup, rov, rother, gpu, part[0], part[1], part[2], part[3],
+           idle, flips, busy, parse, dec, vsetup, wake, wakes, wlock, vdec, decw, hud, phit, pmiss, helper, state, tex, gpwait, gpf, rbusy, rwait, rrec,
+           rsetup, cms[RTC_VTX], cmb[RTC_VTX], cms[RTC_IDX], cmb[RTC_IDX], cms[RTC_XFI], cmb[RTC_XFI], cms[RTC_UBO], ubocpu, cmb[RTC_UBO],
+           cother, nunis, nxtabs, rlist, rup, rov, rother, din, dout, gpu, part[0], part[1], part[2], part[3],
            (b->draws - a->draws) / gp, (b->verts - a->verts) / gp, (b->prims - a->prims) / gu, (b->frag - a->frag) / gu,
            (b->efb_copies - a->efb_copies) / gp, (b->efb_copy_z - a->efb_copy_z) / gp, (b->ind_draws - a->ind_draws) / gp,
            (b->ztex_draws - a->ztex_draws) / gp, (unsigned long long)(b->tex_uploads - a->tex_uploads),
@@ -1092,6 +1213,7 @@ static void perf_second(void) {
     PerfTotals cur = perf_read();
     unsigned vn = gx_vtxfmt_totals(g_vf_now, VFMT_SLOTS);
     if (!g_pt_prev_ns) {
+        thr_second();  /* the first reads: each thread's CPU time from here on */
         g_pt_prev = cur;
         g_pt_prev_ns = g_ps_t0_ns = now;
         memcpy(g_vf_prev, g_vf_now, sizeof g_vf_now);
@@ -1100,6 +1222,7 @@ static void perf_second(void) {
         return;
     }
     uint64_t elapsed = now - g_pt_prev_ns;
+    thr_second();
     unsigned gen = rt_pause_generation();
     int skip = rt_pause_bits() != 0 || gen != g_ps_pause_gen || appletGetFocusState() != AppletFocusState_InFocus ||
                g_pt_prev.shown == 0;
@@ -1115,7 +1238,10 @@ static void perf_second(void) {
     }
     if (kind == SEC_SLOW || kind == SEC_RECOVERY) {
         int note;
-        if (slow_line_take(&g_slow_cap, kind, &note)) slow_line(&g_pt_prev, &cur, elapsed, now_s, kind, g_ps_sec.total);
+        if (slow_line_take(&g_slow_cap, kind, &note)) {
+            slow_line(&g_pt_prev, &cur, elapsed, now_s, kind, g_ps_sec.total);
+            thr_slow_line((double)(cur.shown - g_pt_prev.shown));
+        }
         if (note)
             rt_log("[slow] %u lines written: from now on one slow second in 5 gets a line (stretch and profile reports "
                    "go on as before; %u lines at most)", g_slow_cap.written, g_slow_cap.hard);
@@ -1176,6 +1302,7 @@ static void perf_second(void) {
 static int prof_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("profiler");
     /* one step above the GP thread and the timers on core 2: Horizon does not time-slice equal priorities, so at
      * 0x3B a busy GP thread kept the sampler waiting and its samples bunched where the GP thread was idle. Each
      * wake is a few microseconds; the samples actually taken are logged with each report. */
@@ -1207,6 +1334,7 @@ unsigned long long gx_frames_presented(void);
 static int stall_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("stall");
     unsigned long long last_frames = gx_frames_presented();
     unsigned still = 0;
     int reported = 0;

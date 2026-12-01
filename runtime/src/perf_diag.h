@@ -38,6 +38,9 @@ typedef struct PerfTotals {
     /* of gp_dec (ticks): per-draw setup (plan lookup or creation, format slot, queueing), decoding on the GP thread
      * (inline, and jobs it ran itself), HUD placement (wide_place / wide_anchor); the rest of gp_dec is gp_dec_wait */
     uint64_t gp_vsetup, gp_vdec, gp_hud;
+    /* of gp_vsetup (ticks): waking the decode helper (from before its lock to after the unlock), and of that the wait
+     * for the lock; and the wakes */
+    uint64_t gp_wake, gp_wake_lock, gp_wakes;
     uint64_t plan_hits, plan_misses;  /* the recent plans table (gx_vdec.h) */
     uint64_t draws, verts;
     uint64_t efb_copies, efb_copy_z, ind_draws, ztex_draws;
@@ -52,6 +55,8 @@ typedef struct PerfTotals {
     /* of rt_setup_ns: the copies into the frame's GPU memory, time (ns) and bytes, RTC_*; and the counts copied */
     uint64_t rt_copy_ns[4], rt_copy_bytes[4];
     uint64_t rt_unis, rt_xtabs;  /* register blocks, chunk tables */
+    uint64_t rt_ubo_cpu_ns;      /* of the register blocks and chunk tables copy: the render thread's time on the CPU */
+    uint64_t rt_draws_in, rt_draws_out;  /* the draw list's GX draws, and the GPU draws recorded after merging */
     uint64_t gpu_frames, gpu_ns;
     uint64_t gpu_part_ns[4];     /* GPU_PART_*: scene, EFB copies, picture options, upscale / present */
     uint64_t gpu_split_frames;   /* frames with the split measured */
@@ -81,6 +86,19 @@ void vtxfmt_describe(const VtxFmtTotals* f, char* out, size_t n);
 /* one format's line in the vertex format report, after its share: "1.2 ms (decode 0.9, setup 0.3), 900 vertices in 100
  * draws, decode 1000 ns/vertex, setup 3.00 us/draw, common layout" (ticks: 40.5 MHz) */
 void vtxfmt_timing(uint64_t dec_ticks, uint64_t setup_ticks, uint64_t verts, uint64_t draws, uint32_t layout, char* out, size_t n);
+
+/* ---- CPU time by thread (platform_switch.c: the threads registered by rt_thread_pin, read once a second) ----
+ * One thread's CPU time in a second: ms on a CPU (all its cores), ok 0 when the kernel would not tell. */
+typedef struct ThreadCpu {
+    const char* name;  /* rt_thread_name's, or "?" */
+    int core;
+    double ms;
+    int ok;
+} ThreadCpu;
+/* "core 1 render 14.2, helper 6.1; core 2 GP 30.1, vi 0.1": each thread's ms divided by `frames`, by core
+ * (ascending), threads of the same name and core added up ("guest (9) 0.4" for nine), in the order first seen;
+ * an unreadable thread is "n/a" */
+void thread_cpu_text(const ThreadCpu* t, unsigned n, double frames, char* out, size_t cap);
 
 /* the game's area type (pso-decomp floor_area) -> name and episode ("" when unknown) */
 const char* pso_area_name(uint32_t area);

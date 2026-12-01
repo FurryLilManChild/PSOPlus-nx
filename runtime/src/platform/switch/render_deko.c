@@ -205,6 +205,9 @@ static uint64_t g_tot_setup_ns, g_tot_list_ns, g_tot_upload_ns, g_tot_overlay_ns
  * chunk tables copied; running totals, and the same for the [deko3d] lines (every 120 frames) */
 static uint64_t g_tot_copy_ns[RTC_PARTS], g_tot_copy_bytes[RTC_PARTS], g_tot_unis, g_tot_xtabs;
 static uint64_t g_win_copy_ns[RTC_PARTS], g_win_copy_bytes[RTC_PARTS], g_win_unis, g_win_xtabs;
+/* of the register blocks and chunk tables copy: the render thread's time on the CPU (rt_thread_cpu_ns), against
+ * the wall time above; and the draw list's GX draws in and GPU draws out (after merging, execute) */
+static uint64_t g_tot_ubo_cpu_ns, g_win_ubo_cpu_ns, g_tot_draws_in, g_tot_draws_out, g_win_draws_in, g_win_draws_out;
 static uint64_t g_tot_shown, g_tot_frames, g_tot_busy_ns, g_tot_gpu_wait_ns, g_tot_gpu_frames, g_tot_gpu_ns,
     g_tot_prims, g_tot_frag, g_tot_uploads, g_tot_upload_bytes, g_tot_split_frames, g_tot_part_ns[GPU_PARTS];
 
@@ -285,6 +288,9 @@ void render_perf_totals(PerfTotals* t) {
         t->rt_copy_bytes[k] = LD(g_tot_copy_bytes[k]);
     }
     t->rt_unis = LD(g_tot_unis);
+    t->rt_ubo_cpu_ns = LD(g_tot_ubo_cpu_ns);
+    t->rt_draws_in = LD(g_tot_draws_in);
+    t->rt_draws_out = LD(g_tot_draws_out);
     t->rt_xtabs = LD(g_tot_xtabs);
     t->gpu_frames = LD(g_tot_gpu_frames);
     t->gpu_ns = LD(g_tot_gpu_ns);
@@ -867,6 +873,33 @@ static void blur_pass(const PpImg* s, float sw, float sh, const PpImg* d, float 
     pp_quad(&g_q_blur, s, SAMP_LIN, PB_OPAQUE, DkColorMask_RGBA, dw, dh, px, uv, col, shape);
 }
 
+/* the draw list's pending GPU draw: the first GX draw of a run (its textures, primitive, layout) and the state
+ * current for it, with the indices of every draw merged into it (execute) */
+typedef struct PendDraw {
+    int on;
+    const GxCmd* c;
+    const GxUniforms* u;
+    uint32_t a, b;  /* first index, index count */
+} PendDraw;
+static uint32_t g_draws_out;  /* GPU draws recorded from this frame's draw list */
+/* `c` can be added to the pending draw: the same primitive, layout and textures, its indices right after */
+static int pd_join(const PendDraw* p, const GxCmd* c) {
+    return c->prim == p->c->prim && c->layout == p->c->layout && c->a == p->a + p->b &&
+           !memcmp(c->tex, p->c->tex, sizeof c->tex);
+}
+static void pd_flush(PendDraw* p) {
+    if (!p->on) return;
+    p->on = 0;
+    const GxCmd* c = p->c;
+    if (c->layout != g_fr_layout) gx_bind_vtx(c->layout);
+    bind_textures(c, p->u);
+    dkCmdBufDrawIndexed(g_cmd, c->prim == GXP_TRIANGLES ? DkPrimitive_Triangles
+                               : c->prim == GXP_LINES   ? DkPrimitive_Lines
+                                                        : DkPrimitive_Points,
+                        p->b, 1, p->a, 0, 0);
+    g_draws_out++;
+}
+
 /* bloom and grading on the EFB, right after the last 3D draw before a picture (the HUD stays as drawn) */
 static void post_process(int in_race, const GxUniforms* cur) {
     float bloom = in_race && !AB_NOBLOOM ? (float)g_settings.bloom / 100.0f : 0.0f;  /* menus with lit models went white (GL) */
@@ -1051,6 +1084,7 @@ typedef struct { uint8_t* px; unsigned frame; } Shot;
 static int shot_thread(void* arg) {
     Shot* sh = arg;
     rt_thread_pin(2);
+    rt_thread_name("shot");
     rt_thread_lower_priority();
     uint64_t t0 = armGetSystemTick();
     char path[96];
@@ -1528,13 +1562,15 @@ static void execute(GxFrame* f) {
     const uint32_t xstride = ((uint32_t)sizeof(GxXTab) + DK_UNIFORM_BUF_ALIGNMENT - 1) & ~(DK_UNIFORM_BUF_ALIGNMENT - 1);
     uint32_t uoff = SLOT_CMD + SLOT_VTX, xoff_ubo = uoff + f->nunis * ustride;
     int ubo_ok = f->nunis * ustride + f->nxtabs * xstride <= SLOT_UBO;
-    uint64_t tc4 = armGetSystemTick();
+    uint64_t tc4 = armGetSystemTick(), cpu4 = rt_thread_cpu_ns();
     if (ubo_ok) {
         for (uint32_t i = 0; i < f->nunis; i++) memcpy(cpu + uoff + i * ustride, &f->unis[i], sizeof(GxUniforms));
         for (uint32_t i = 0; i < f->nxtabs; i++) memcpy(cpu + xoff_ubo + i * xstride, &f->xtabs[i], sizeof(GxXTab));
     }
     {   /* the copies' times and sizes ([slow] render section, [deko3d] lines) */
-        uint64_t tc5 = armGetSystemTick();
+        uint64_t tc5 = armGetSystemTick(), cpu5 = rt_thread_cpu_ns();
+        uint64_t ubo_cpu = cpu5 > cpu4 ? cpu5 - cpu4 : 0;  /* 0 when the kernel cannot tell */
+        g_tot_ubo_cpu_ns += ubo_cpu, g_win_ubo_cpu_ns += ubo_cpu;
         uint64_t ns[RTC_PARTS] = {armTicksToNs(tc1 - tc0), armTicksToNs(tc2 - tc1), armTicksToNs(tc3 - tc2), armTicksToNs(tc5 - tc4)};
         uint64_t by[RTC_PARTS] = {(uint64_t)vbytes[GX_VL_COMMON] + vbytes[GX_VL_FULL], (uint64_t)ncopy * 4,
                                   (uint64_t)nximg * XF_IMAGE_BYTES + (g_ab_on == 1 ? xbytes : 0),
@@ -1575,8 +1611,16 @@ static void execute(GxFrame* f) {
     }
     uint64_t t_list = armGetSystemTick();
     g_tot_setup_ns += armTicksToNs(t_list - t_setup);
+    /* back-to-back GX draws become one GPU draw (pd_join): the first one's draw is held as pending and later draws
+     * with the same primitive, layout and textures whose indices follow on are added to it, as long as nothing
+     * between them bound anything (only STATE commands that changed neither the register block nor the chunk
+     * table). Anything else first records the pending draw, with the state that was current for it. */
+    PendDraw pd = {0};
+    uint32_t ndraw_in = 0;
+    g_draws_out = 0;
     for (uint32_t i = 0; i < f->ncmds; i++) {
         if (ipost < npost && i > post_at[ipost]) {
+            pd_flush(&pd);
             ipost++;
             post_process(f->in_race, cur);
             gs_mark(GPU_PART_SCENE);
@@ -1584,6 +1628,8 @@ static void execute(GxFrame* f) {
         const GxCmd* c = &f->cmds[i];
         switch (c->type) {
         case GXC_STATE: {
+            if (ubo_ok && c->a == cur_regs && c->b == cur_xtab) break;  /* binds nothing: a pending draw stays open */
+            pd_flush(&pd);
             if (!ubo_ok) { cur = NULL; break; }
             if (c->b != cur_xtab) {
                 cur_xtab = c->b;
@@ -1611,15 +1657,24 @@ static void execute(GxFrame* f) {
             break;
         }
         case GXC_DRAW:
-            if (!cur || c->a + c->b > ncopy || c->layout >= GX_VLAYOUTS || !vwhole[c->layout]) break;
-            if (c->layout != g_fr_layout) gx_bind_vtx(c->layout);
-            bind_textures(c, cur);
-            dkCmdBufDrawIndexed(g_cmd, c->prim == GXP_TRIANGLES ? DkPrimitive_Triangles
-                                       : c->prim == GXP_LINES   ? DkPrimitive_Lines
-                                                                : DkPrimitive_Points,
-                                c->b, 1, c->a, 0, 0);
+            ndraw_in++;
+            if (!cur || c->a + c->b > ncopy || c->layout >= GX_VLAYOUTS || !vwhole[c->layout]) {
+                pd_flush(&pd);  /* dropped; it still ends the run of draws */
+                break;
+            }
+            if (pd.on && pd_join(&pd, c)) {
+                pd.b += c->b;
+                break;
+            }
+            pd_flush(&pd);
+            pd.on = 1;
+            pd.c = c;
+            pd.u = cur;
+            pd.a = c->a;
+            pd.b = c->b;
             break;
         case GXC_COPY:
+            pd_flush(&pd);
             if (cur) {
                 gs_mark(c->copy[4] ? GPU_PART_PRESENT : GPU_PART_COPY);
                 efb_copy(c, cur);
@@ -1628,6 +1683,7 @@ static void execute(GxFrame* f) {
             }
             break;
         case GXC_TEXBLIT: {  /* an EFB copy into the top left of a larger copy texture (gx_render.h) */
+            pd_flush(&pd);
             int sid = (int)c->copy[0], did = (int)c->copy[1];
             tex_prepare(sid);
             tex_prepare(did);
@@ -1655,9 +1711,12 @@ static void execute(GxFrame* f) {
             gs_mark(GPU_PART_SCENE);
             break;
         }
-        default: break;
+        default: pd_flush(&pd); break;
         }
     }
+    pd_flush(&pd);
+    g_tot_draws_in += ndraw_in, g_win_draws_in += ndraw_in;
+    g_tot_draws_out += g_draws_out, g_win_draws_out += g_draws_out;
     uint64_t t_ov = armGetSystemTick();
     g_tot_list_ns += armTicksToNs(t_ov - t_list);
     if (g_fb_slot >= 0) {
@@ -1707,9 +1766,11 @@ static void execute(GxFrame* f) {
                armTicksToNs(busy) / 1e6, armTicksToNs(g_last_gpu) / 1e6, g_last_upload >> 10);
     if (++g_busy_frames == 120) {
         rt_log("[deko3d] %.2f ms/frame on the render thread (%.2f waiting for the GPU), %llu KB/frame texture uploads; "
-               "specialized shaders for %llu of %llu states",
+               "specialized shaders for %llu of %llu states; draws per frame %.0f in, %.0f to the GPU",
                armTicksToNs(g_busy_ticks) / 120 / 1e6, armTicksToNs(g_gpu_ticks) / 120 / 1e6,
-               (unsigned long long)(g_upload_bytes / 120 / 1024), g_spec_hits, g_spec_hits + g_spec_misses);
+               (unsigned long long)(g_upload_bytes / 120 / 1024), g_spec_hits, g_spec_hits + g_spec_misses,
+               g_win_draws_in / 120.0, g_win_draws_out / 120.0);
+        g_win_draws_in = g_win_draws_out = 0;
         double n = g_gpu_n ? (double)g_gpu_n : 1.0;
         rt_log("[deko3d]   GPU %.2f ms/frame (longest %.2f) at %.1fx internal resolution; per frame %.0f vertex shader runs, "
                "%.0f fragment shader runs, %.0f primitives",
@@ -1725,10 +1786,12 @@ static void execute(GxFrame* f) {
             g_gs_frames = g_gs_overs = 0;
         }
         rt_log("[deko3d]   recording copies per frame: vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms "
-               "%.2f MB, register blocks and chunk tables %.2f ms %.2f MB (%.0f register blocks, %.0f chunk tables)",
+               "%.2f MB, register blocks and chunk tables %.2f ms (on the CPU %.2f) %.2f MB (%.0f register blocks, %.0f chunk tables)",
                g_win_copy_ns[RTC_VTX] / 120.0 / 1e6, g_win_copy_bytes[RTC_VTX] / 120.0 / 1048576.0, g_win_copy_ns[RTC_IDX] / 120.0 / 1e6,
                g_win_copy_bytes[RTC_IDX] / 120.0 / 1048576.0, g_win_copy_ns[RTC_XFI] / 120.0 / 1e6, g_win_copy_bytes[RTC_XFI] / 120.0 / 1048576.0,
-               g_win_copy_ns[RTC_UBO] / 120.0 / 1e6, g_win_copy_bytes[RTC_UBO] / 120.0 / 1048576.0, g_win_unis / 120.0, g_win_xtabs / 120.0);
+               g_win_copy_ns[RTC_UBO] / 120.0 / 1e6, g_win_ubo_cpu_ns / 120.0 / 1e6, g_win_copy_bytes[RTC_UBO] / 120.0 / 1048576.0,
+               g_win_unis / 120.0, g_win_xtabs / 120.0);
+        g_win_ubo_cpu_ns = 0;
         memset(g_win_copy_ns, 0, sizeof g_win_copy_ns);
         memset(g_win_copy_bytes, 0, sizeof g_win_copy_bytes);
         g_win_unis = g_win_xtabs = 0;
@@ -1784,6 +1847,7 @@ int render_poll_quit(void) { return 0; }
 static int render_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);
+    rt_thread_name("render");
     dk_setup();
     for (;;) {
         mtx_lock(&g_lock);

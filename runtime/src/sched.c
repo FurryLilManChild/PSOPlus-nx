@@ -68,6 +68,7 @@ static void load_cpu_from_context(Cpu* c, uint32_t ctx) {
 static int thread_main(void* arg) {
     GThread* g = arg;
     rt_thread_pin(0);
+    rt_thread_name("guest");
     profile_register_thread();
     mtx_lock(&g_lock);
     while (g_running != g) cnd_wait(&g->cv, &g_lock);
@@ -451,6 +452,7 @@ uint32_t sched_get_decrementer(void) {
 static int dec_main(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("dec");
     mtx_lock(&g_dec_lock);
     for (;;) {
         if (g_dec_deadline == INT64_MAX) { cnd_wait(&g_dec_cv, &g_dec_lock); continue; }

@@ -10,8 +10,9 @@ WRONG BUILD. Otherwise prints the facts, each with the log line it comes from:
   end        how the run ended: fatal error, host crash (with exe+offsets to symbolize), or still running
   pace       the [pace] lines (frames per second, game work, GPU)
   slow       slow stretches ([slow] stretch lines; each slow second has a full [slow] line in the log)
-  timing     the [slow] lines' GP thread and render thread parts averaged (old and new line formats), the last
-             [perf] draw processing parts and [deko3d] recording copies lines, the last vertex format report
+  timing     the [slow] lines' GP thread and render thread parts averaged (every line format so far: speed test 2's
+             adds the helper wakes, the copy's CPU time and the draws merged), the CPU by thread lines averaged per
+             core and thread, the last [perf] draw processing parts and [deko3d] lines, the last vertex format report
   area       the game's floor / area changes ([area]), the port menu's pause ([menu], [pause])
   devices    unmodelled register accesses ([mmio]), DSP/AX, disc and card errors
   err        the .err.log beside a numbered Switch log (logs/psoplus-NNN.log): a fatal error's message
@@ -26,7 +27,17 @@ import sys
 
 
 NUM = r"([\d.]+)"
-# [slow] line parts; the new lines name the vertex decode's and the copies' parts, the old ones do not
+# [slow] line parts; the new lines name the vertex decode's and the copies' parts, the old ones do not; the v3 lines
+# (speed test 2) add waking the helper (a part of the per-draw setup), the copy's time on the CPU and the draws merged
+SLOW_GP_V3 = re.compile(r"GP thread {0} ms/frame busy: parsing and other {0}, vertex decode {0} \[per-draw setup {0} \(of it waking "
+                        r"the helper {0} ms, {0} wakes, of it waiting for the lock {0}\), decoding on this thread {0}, waiting for "
+                        r"the helper {0}, HUD placement {0}; draw plans per frame {0} reused, {0} made\] \+ helper {0}".format(NUM))
+SLOW_RT_V3 = re.compile(r"recording {0} \(vertex and state copies {0} \[vertices {0} ms {0} MB, indices {0} ms {0} MB, XF chunk "
+                        r"images {0} ms {0} MB, register blocks and chunk tables {0} ms \(on the CPU {0}\) {0} MB, other setup {0}; "
+                        r"{0} register blocks, {0} chunk tables\], draw list {0} of it texture uploads {0}, overlay and present {0}, "
+                        r"other {0}; draws {0} in, {0} to the GPU\)".format(NUM))
+CPU_LINE = re.compile(r"\[slow\]\s+CPU by thread, ms/frame \({0} frames shown\): (.*)$".format(NUM))
+CPU_ITEM = re.compile(r"^(.+?)(?: \((\d+)\))? ([\d.]+|n/a)$")
 SLOW_GP_NEW = re.compile(r"GP thread {0} ms/frame busy: parsing and other {0}, vertex decode {0} \[per-draw setup {0}, decoding on "
                          r"this thread {0}, waiting for the helper {0}, HUD placement {0}; draw plans per frame {0} reused, {0} made\] "
                          r"\+ helper {0}".format(NUM))
@@ -40,17 +51,21 @@ SLOW_RT_OLD = re.compile(r"recording {0} \(vertex and state copies {0}, draw lis
 
 def slow_timing(lines):
     """the [slow] lines' GP and render parts, averaged; returns printable lines"""
-    gp_new, gp_old, rt_new, rt_old = [], [], [], []
+    gp_v3, rt_v3, gp_new, gp_old, rt_new, rt_old = [], [], [], [], [], []
     for l in lines:
         if "[slow]" not in l or "ms/frame busy" not in l:
             continue
-        m = SLOW_GP_NEW.search(l)
+        m = SLOW_GP_V3.search(l) or SLOW_GP_NEW.search(l)
         if m:
-            gp_new.append([float(x) for x in m.groups()])
+            (gp_v3 if m.re is SLOW_GP_V3 else gp_new).append([float(x) for x in m.groups()])
         else:
             m = SLOW_GP_OLD.search(l)
             if m:
                 gp_old.append([float(x) for x in m.groups()])
+        m = SLOW_RT_V3.search(l)
+        if m:
+            rt_v3.append([float(x) for x in m.groups()])
+            continue
         m = SLOW_RT_NEW.search(l)
         if m:
             rt_new.append([float(x) for x in m.groups()])
@@ -63,6 +78,19 @@ def slow_timing(lines):
         return [sum(c) / len(rows) for c in zip(*rows)]
 
     out = []
+    if gp_v3:
+        a = avg(gp_v3)
+        out.append("GP (%d [slow] lines of speed test 2's format, average ms/frame): busy %.1f, parsing and other %.1f, vertex "
+                   "decode %.1f [per-draw setup %.2f (of it waking the helper %.3f, %.1f wakes, of it waiting for the lock %.3f), "
+                   "decoding on this thread %.2f, waiting for the helper %.2f, HUD placement %.2f; plans per frame %.0f reused, "
+                   "%.0f made] + helper %.1f" % tuple([len(gp_v3)] + a))
+    if rt_v3:
+        a = avg(rt_v3)
+        out.append("render (%d [slow] lines of speed test 2's format, average per frame): recording %.1f ms, vertex and state "
+                   "copies %.1f [vertices %.2f ms %.2f MB, indices %.2f ms %.2f MB, XF chunk images %.2f ms %.2f MB, register "
+                   "blocks and chunk tables %.2f ms (on the CPU %.2f) %.2f MB, other setup %.2f; %.0f register blocks, %.0f chunk "
+                   "tables], draw list %.1f (texture uploads %.1f), overlay and present %.1f, other %.1f; draws %.0f in, %.0f to "
+                   "the GPU" % tuple([len(rt_v3)] + a))
     if gp_new:
         a = avg(gp_new)
         out.append("GP (%d new-format [slow] lines, average ms/frame): busy %.1f, parsing and other %.1f, vertex decode %.1f "
@@ -83,6 +111,37 @@ def slow_timing(lines):
         out.append("render (%d old-format [slow] lines, average per frame): recording %.1f ms, vertex and state copies %.1f, "
                    "draw list %.1f" % tuple([len(rt_old)] + a))
     return out
+
+
+def cpu_by_thread(lines):
+    """the [slow] CPU by thread lines: each core's threads, ms/frame averaged over the lines that have them"""
+    acc, order, nlines = {}, [], 0
+    for l in lines:
+        m = CPU_LINE.search(l)
+        if not m:
+            continue
+        nlines += 1
+        for core_part in m.group(2).split("; "):
+            cm = re.match(r"core (\d+) (.*)$", core_part)
+            if not cm:
+                continue
+            for item in cm.group(2).split(", "):
+                im = CPU_ITEM.match(item)
+                if not im:
+                    continue
+                key = (int(cm.group(1)), im.group(1) + (" (%s)" % im.group(2) if im.group(2) else ""))
+                if key not in acc:
+                    acc[key] = []
+                    order.append(key)
+                if im.group(3) != "n/a":
+                    acc[key].append(float(im.group(3)))
+    if not nlines:
+        return []
+    parts = []
+    for core in sorted({k[0] for k in order}):
+        items = ["%s %s" % (k[1], "%.1f" % (sum(acc[k]) / len(acc[k])) if acc[k] else "n/a") for k in order if k[0] == core]
+        parts.append("core %d %s" % (core, ", ".join(items)))
+    return ["CPU by thread (%d [slow] lines, average ms/frame): %s" % (nlines, "; ".join(parts))]
 
 
 def last_with(lines, pat, after=0):
@@ -124,8 +183,9 @@ def main():
             print("%-10s (no lines)" % tag)
         for k, (i, l) in enumerate(hits):
             print("%-10s %6d: %s" % (tag if k == 0 else "", i, l.strip()[:220]))
-    timing = slow_timing(lines)
+    timing = slow_timing(lines) + cpu_by_thread(lines)
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[perf\]\s+draw processing parts")]
+    timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\] .*draws per frame")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"\[deko3d\]\s+recording copies")]
     timing += ["%6d: %s" % (i, l.strip()[:400]) for i, l in last_with(lines, r"vertex formats by (decode|decode and setup) time", 5)
                if "[profile-" in l]

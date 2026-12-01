@@ -167,6 +167,7 @@ static int di_timer(void* arg) {
      * code, kept this thread from running (Horizon does not time-slice equal priorities), so disc
      * reads completed seconds late (10-30 s stalls at boot, freezes in races) */
     rt_thread_pin(2);
+    rt_thread_name("di timer");
     mtx_lock(&g_di_lock);
     for (;;) {
         if (g_di_done_at < 0) { cnd_wait(&g_di_cv, &g_di_lock); continue; }

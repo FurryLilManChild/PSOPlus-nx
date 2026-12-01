@@ -196,7 +196,26 @@ static void test_names(void) {
     CHECK(strstr(s, "decode 0 ns/vertex") && strstr(s, "full layout"), "timing, nothing counted: %s", s);
 }
 
+static void test_thread_cpu(void) {
+    char out[512];
+    /* 30 frames: ms in the second / 30 */
+    ThreadCpu t[] = {{"GP", 2, 903, 1},     {"render", 1, 426, 1}, {"guest", 0, 6, 1}, {"helper", 1, 183, 1},
+                     {"guest", 0, 6, 1},    {"vi", 2, 3, 1},       {"game", 0, 900, 1}, {"ai", 2, 0, 0},
+                     {NULL, 3, 30, 1}};
+    thread_cpu_text(t, 9, 30, out, sizeof out);
+    CHECK(!strcmp(out, "core 0 guest (2) 0.4, game 30.0; core 1 render 14.2, helper 6.1; core 2 GP 30.1, vi 0.1, ai n/a; core 3 ? 1.0"),
+          "thread line: %s", out);
+    thread_cpu_text(t, 0, 30, out, sizeof out);
+    CHECK(out[0] == 0, "no threads: empty");
+    thread_cpu_text(t, 1, 0, out, sizeof out);
+    CHECK(!strcmp(out, "core 2 GP 903.0"), "no frames: per second (%s)", out);
+    char small[12];
+    thread_cpu_text(t, 9, 30, small, sizeof small);
+    CHECK(strlen(small) == 11, "cut to the buffer (%s)", small);
+}
+
 int main(void) {
+    test_thread_cpu();
     test_slow();
     test_cap();
     test_slow_lines();

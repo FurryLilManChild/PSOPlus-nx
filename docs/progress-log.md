@@ -1,5 +1,46 @@
 # Progress log (newest first)
 
+## 2026-11-30: Speed test 2: merged draws, batched helper wakes, CPU time by thread (test build, not yet run on the console)
+
+The three changes approved after speed test 1:
+
+- Merged draws (Switch renderer only, render_deko.c; render_gl.c unchanged). The draw list keeps a pending GPU draw:
+  a GX draw is added to it when it has the same primitive, vertex layout and eight textures, its indices follow on
+  from the pending draw's (first index = pending first + count), it passes the usual checks (a state bound, indices
+  in the buffer, its layout whole), and every command since was a STATE that bound nothing (the same register block
+  and the same chunk table as bound). The pending draw is recorded (layout, textures with the sampler modes of the
+  state current for it, one indexed draw) before: a STATE that changes the register block or the chunk table (before
+  its binds), an EFB copy, a texture blit, any other command, a dropped draw, the bloom / grading insertion point,
+  and the end of the list (before the overlay). Everything else keeps its order.
+- Batched helper wakes (gx_render.c dj_queue). A sleeping decode helper is woken only when at least DJ_WAKE_BATCH (16)
+  jobs wait, and the GP thread clears the sleeping flag under the lock when it wakes it, so one wake per batch, not
+  one per draw. The helper's 2 ms timed wait and gx_decode_sync are unchanged: the GP thread still runs every job not
+  taken and waits for the one in progress before anything reads the vertices, so nothing depends on a wake.
+- Measurement. Draws per frame in (GX) and out (to the GPU): "[deko3d]" first line ("draws per frame N in, M to the
+  GPU") and the [slow] line's render section ("draws N in, M to the GPU"); the [slow] line's "per frame N draws" is
+  now "per frame N GX draws" (same figure). Waking the helper: time from before its lock to after the unlock, of it
+  the wait for the lock, and the wakes, shown inside the per-draw setup (a part of it, not added to any total) in the
+  [slow] GP section and the [perf] "draw processing parts" line. The register blocks and chunk tables copy: the render
+  thread's time on the CPU beside the wall time ("(on the CPU x)"), [slow] and "[deko3d]   recording copies".
+  CPU time by thread: every thread registers at rt_thread_pin (kernel handle, core, caller as an offset from the
+  program's start) and most name themselves (rt_thread_name: game, guest, watch, GP, helper, render, ax, ai, vi, di
+  timer, dec, card writer, profiler, stall, shot, disc convert; 32 at most). "[threads] name core offset" lines list
+  them once; after each [slow] line a "[slow]   CPU by thread, ms/frame" line gives each thread's CPU ms per shown
+  frame in that second, by core (threads of one name on one core added up, "guest (9)"); "n/a" where the kernel
+  would not tell (logged once). tools/read_log.py parses and averages the new [slow] parts and the CPU by thread
+  lines, and still reads the older lines.
+
+Checks: perf_diag_test 73 checks pass (new: the CPU by thread text); vdec_test 24,204 checks pass; the other host
+tests that build here pass; the Switch build compiles and links with no new warnings; read_log.py reads a line made
+from each format string (speed test 1's and this one's).
+
+The next console run (same place, VR Spaceship) should show: "[threads]" lines near the start; "draws per frame N in,
+M to the GPU" with M well under N if runs of same-texture draws are common (how much is the question this answers);
+the GPU's own ms and the render thread's draw list time, to see what fewer GPU draws buy; the wakes per frame (at most one
+per 16 draws queued, against about one per draw before) and whether the per-draw setup fell; the CPU by thread line, which says what
+really runs on cores 1 and 2 (render, helper, ax against GP and the timers) and whether the register copy's wall time
+is CPU time or time spent preempted. The picture should look the same; anything drawn wrong is a merge bug.
+
 ## 2026-11-30: Smaller decoded vertices, reused draw plans, split vertex and copy timers (test build, not yet run on the console)
 
 Measured before (VR Spaceship, 26 fps, about 6,700 draws and 58,000 vertices a frame): GP thread 27.3 ms a frame, of

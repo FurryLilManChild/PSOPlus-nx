@@ -108,6 +108,7 @@ static void ax_mix(uint32_t addr, uint32_t size) {
 static int ax_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);  /* the Switch's render-thread core (the game has core 0, the GP thread core 2) */
+    rt_thread_name("ax");
     /* above the render thread: Horizon does not time-slice equal priorities, and a render frame (30+ ms
      * at stock clocks) kept mixes waiting past their 5 ms deadline (hardware test 27: ~10% of audio
      * frames dropped in races, crackling) */
@@ -234,6 +235,7 @@ int ai_det_try_raise(void) {  /* 1: one was raised or is being handled (the retr
 static int ai_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+    rt_thread_name("ai");
     uint64_t next = rt_ticks();
     for (;;) {
         if (!atomic_load(&g_ai_dma_on)) {

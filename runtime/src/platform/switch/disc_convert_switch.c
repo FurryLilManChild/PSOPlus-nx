@@ -136,6 +136,7 @@ typedef struct {
 static void* writer(void* p) {
     Conv* c = p;
     rt_thread_pin(1);  /* its own core: on the main thread's core the main thread's higher priority would starve it */
+    rt_thread_name("disc convert");
     pthread_mutex_lock(&c->mx);
     for (;;) {
         while (!c->pending && !c->quit) pthread_cond_wait(&c->cv, &c->mx);

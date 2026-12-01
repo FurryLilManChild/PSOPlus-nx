@@ -558,6 +558,7 @@ void rt_thread_raise_priority(void) {
 #endif
 }
 #endif
+void rt_thread_name(const char* name) { (void)name; }  /* CPU time by thread: Switch only */
 uint64_t rt_thread_cpu_ns(void) { return 0; }  /* not measured on PC / phones ([pace] says "unknown") */
 void rt_thread_yield(void) {}                   /* plenty of cores there; menu.cpp only needs it on the Switch */
 void platform_set_handheld_gpu(int on) { (void)on; }

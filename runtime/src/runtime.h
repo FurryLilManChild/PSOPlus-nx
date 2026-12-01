@@ -56,6 +56,8 @@ void platform_game_step_work(uint64_t work_ns);  /* the game thread's work for o
 void rt_thread_start(int (*fn)(void*), void* arg);  /* a host thread with a large stack (guest code is deep) */
 void platform_sample_threads(void);  /* debugging: log where every other host thread is (desktop) */
 void rt_thread_pin(int core);  /* run the calling thread on CPU core `core` (Switch: 0 guest, 1 render, 2 timers) */
+void rt_thread_name(const char* name);  /* Switch: the calling thread's name for its CPU time figures (a string literal;
+                                        * after rt_thread_pin, which registers it); elsewhere nothing */
 void rt_thread_lower_priority(void);
 void rt_thread_raise_priority(void);  /* one step above the other threads: short, deadline-bound work (the audio mixer) */
 uint64_t rt_thread_cpu_ns(void);  /* the calling thread's CPU time in ns (Switch); 0 = unknown (elsewhere) */

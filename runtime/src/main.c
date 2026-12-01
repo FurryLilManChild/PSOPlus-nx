@@ -44,6 +44,7 @@ static int g_watch_leave;
 static int watch_thread(void* arg) {
     (void)arg;
     rt_thread_pin(3);
+    rt_thread_name("watch");
     uint32_t last = mem_r32(g_watch_addr);
     rt_log("[watch] %08X = %08X, waiting for %08X", g_watch_addr, last, g_watch_val);
     for (;;) {
@@ -81,6 +82,7 @@ static int watch_thread(void* arg) {
 static int game_thread(void* arg) {
     (void)arg;
     rt_thread_pin(0);
+    rt_thread_name("game");
     profile_register_thread();
     sched_enter_boot_thread();
     ppc_enter_guest_thread();  /* the Switch's generated code reads the memory base from x28 */
